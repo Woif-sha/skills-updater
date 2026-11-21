@@ -26,6 +26,8 @@
 
 全部检查或更新也包含已安装或已注册的 [CodeGraph](workflows/maintain-codegraph.md)：Agent 核对官方发布版本、实际命令入口及代理接入状态，通过官方命令维护。npm 安装途径需要 npm；CodeGraph 自带分析运行时，不依赖系统 Node.js 的主版本。
 
+REA 维护会同步已配置客户端（包括 Codex、WorkBuddy）及其配套 Skill 到系统 nvm 安装。REA 和 CodeGraph 升级验证后会清理已失效的旧包、命令入口及 npm 置换残留；保留运行时、项目索引和配置备份。受占用或删除限制阻止的清理会明确报告为未完成。
+
 ## 安装 Skills Updater
 
 推荐把仓库直接克隆到统一 Skill 目录，并为这个根 Git 工作树写入完整来源元数据。以下 PowerShell 命令适用于全新安装：

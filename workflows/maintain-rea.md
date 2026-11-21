@@ -26,18 +26,31 @@ report it and stop this workflow before any remote lookup or mutation.
    upgrade runtime. Check the installed Skill against the same package's
    `skills/reverse-engineer-anything` directory, including references. Report
    local/latest npm versions, runtime compatibility, and whether the Skill
-   matches the installed package. Do not stop at the Git CLI's `unknown_version`.
+   matches the installed package. Inspect the maintenance inventory for other
+   existing client registrations and installed Skill destinations too; report
+   older launchers and stale copies even when the current client is aligned.
+   Do not stop at the Git CLI's `unknown_version`.
 3. A check-only request ends here. Keep the npm semver separate from
    `installedBaseVersion`; do not invent `.openskills.json` Git provenance or
    edit the generated registry to make this package appear Git-managed.
 4. For default or all-Skill updates, update REA only when the npm release is
    newer, and refresh the Skill only when it differs from the owning package
-   or the package was upgraded. If both already match, report no action. A
+   or the package was upgraded. Synchronize older client launchers under the
+   established shared-installation preference and finish obsolete-package cleanup.
+   Report no action only when those clients and copies align and no pending
+   cleanup remains. A
    Skill-refresh-only request uses the current package's `--skill-client` setup
    scope below; it does not upgrade REA or Node. Honor explicit runtime migration
    requests separately.
 
 ## Update And Refresh
+
+Maintain all existing REA registrations and installed Skill destinations together
+unless the user selects a narrower scope. On this Windows host, Codex and
+WorkBuddy share the system nvm installation. Inspect the updater's maintenance
+inventory, retain each client's provider overrides, and migrate verified old
+launchers to that shared installation under the user's synchronization request.
+Do not add detected clients that have no existing REA registration.
 
 1. Use an existing compatible system Node runtime. On this user's Windows host,
    prefer system nvm over WorkBuddy's bundled Node installation. When a runtime
@@ -70,6 +83,22 @@ report it and stop this workflow before any remote lookup or mutation.
    `rea doctor --client codex --skill --json` and report failed checks precisely.
    File readiness does not prove the active MCP connection has reloaded: restart
    or reconnect the affected client before claiming its live server is upgraded.
+
+If setup refuses a client field whose native meaning it cannot establish,
+preserve that field rather than guessing a replacement. After a verified launcher
+migration, refresh its Skill independently with `setup --skill-client CLIENT`
+(preview, then apply the same scope) and test that client's exact command and
+environment through a fresh MCP handshake. Report native-client reconnection
+separately from that process verification.
+
+After all selected launchers and Skill copies verify against the new package,
+remove superseded REA packages and their own command shims from old prefixes.
+First confirm that no live registration or process still references those paths;
+stop only identified obsolete REA processes when necessary. Resolve each deletion
+target inside the verified old package/prefix, and leave Node runtimes, other
+packages, configuration backups and analysis data intact. Verify absence after
+cleanup. An occupied path is pending cleanup, not a fully completed maintenance
+result; retry cleanup after its identified process releases it.
 
 Refresh the Skill through the owning REA package's setup, rather than installing
 repository-main instructions independently. Keep this workflow outside the

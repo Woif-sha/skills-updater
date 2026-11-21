@@ -38,7 +38,8 @@ Use the official installer to refresh managed instructions; do not invent a
 
 1. For an authorized update, use `<installed launcher> upgrade` (or
    `upgrade VERSION` for an explicit pin). If the version is already current
-   and integration is healthy, report no action. For npm installations, first
+   and integration is healthy, skip package installation but still check for
+   superseded-installation cleanup below. For npm installations, first
    verify that the active `npm config get prefix` owns this launcher: the
    upgrader invokes npm from PATH, so a different nvm version updates a
    different prefix. Use the owning prefix, or treat an authorized move to the
@@ -70,3 +71,16 @@ Use the official installer to refresh managed instructions; do not invent a
 
 Keep this maintenance workflow in skills-updater so CodeGraph's installer cannot
 overwrite it when refreshing its own agent instructions.
+
+## Remove Superseded Installations
+
+After the new launcher and MCP process verify, finish npm cleanup in the same
+maintenance run. Inspect npm's reported displaced directory and old nvm prefixes
+for CodeGraph packages and shims. Confirm package ownership and that existing
+registrations resolve the new launcher. Stop only processes identified as using
+the displaced or superseded CodeGraph installation, then remove those exact
+package directories and their own shims. Resolve deletion targets within the
+verified package parent/prefix; do not remove Node runtimes, unrelated packages,
+project indexes, or client configuration. Verify the old paths are absent.
+Report a locked path as pending cleanup and finish it after releasing the owner,
+rather than treating successful installation alone as completed maintenance.

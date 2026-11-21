@@ -26,6 +26,8 @@ When this Skill handles a check or update, the agent also follows the [REA maint
 
 All-entry checks and updates also include installed or registered [CodeGraph](workflows/maintain-codegraph.md): the agent checks its official release, actual launcher and agent integration, and uses its maintenance commands. The npm installation route needs npm; CodeGraph bundles its analysis runtime rather than relying on the system Node.js major version.
 
+REA maintenance aligns existing clients, including Codex and WorkBuddy, and their bundled Skills with the system nvm installation. After upgrade verification, REA and CodeGraph maintenance removes superseded packages, command shims and npm displacement residue while retaining runtimes, project indexes and configuration backups. Cleanup blocked by an occupied file or deletion restriction is reported as incomplete.
+
 ## Install Skills Updater
 
 The recommended layout is a clone under the canonical Skill directory with explicit metadata for the root Git worktree. The following PowerShell commands are for a new installation:
