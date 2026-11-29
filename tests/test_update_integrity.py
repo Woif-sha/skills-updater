@@ -27,8 +27,9 @@ def run_git(repo: Path, *arguments: str) -> str:
     return result.stdout.strip()
 
 
-def _git_observation(source):
-    probe = updater.probe_git_worktree(source)
+def _git_observation(source, *, probe=None):
+    if probe is None:
+        probe = updater.probe_git_worktree(source)
     return updater.RemoteObservation.from_source(
         source,
         revision=probe.remote_version,
@@ -1767,6 +1768,17 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
         configure_git(local)
         return remote, seed, local, version_a
 
+    def create_local_worktree(self, root: Path, origin_url: str) -> tuple[Path, str]:
+        local = root / "skills" / "demo"
+        local.mkdir(parents=True)
+        run_git(local, "init", "--initial-branch=main")
+        configure_git(local)
+        (local / "SKILL.md").write_text("version-a\n", encoding="utf-8")
+        run_git(local, "add", "SKILL.md")
+        run_git(local, "commit", "-m", "version a")
+        run_git(local, "remote", "add", "origin", origin_url)
+        return local, run_git(local, "rev-parse", "HEAD")
+
     def advance_remote(self, seed: Path, content: str = "version-b\n") -> str:
         (seed / "SKILL.md").write_text(content, encoding="utf-8")
         run_git(seed, "add", "SKILL.md")
@@ -1907,7 +1919,7 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
 
             self.assertEqual(metadata_path.read_bytes(), concurrent_bytes)
 
-    def test_registry_separates_installed_base_from_git_head(self):
+    def test_equal_head_with_stale_base_only_refreshes_metadata(self):
         from scripts.skills_registry import sync_registry
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1926,13 +1938,6 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             self.assertEqual(metadata["installedBaseVersion"], version_a)
 
-    def test_equal_head_with_stale_base_only_refreshes_metadata(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            remote, seed, local, version_a = self.create_remote_and_clone(root)
-            version_b = self.advance_remote(seed)
-            run_git(local, "pull", "--ff-only")
-            metadata_path = self.write_metadata(local, remote, version_a)
             skill_bytes = (local / "SKILL.md").read_bytes()
             source = self.source_for(local, metadata_path)
 
@@ -2099,32 +2104,6 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
                     ).returncode,
                     1,
                 )
-
-    def test_git_cleanup_failure_reports_committed_update_state(self):
-        import scripts.agent_skill_updater as updater
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            remote, seed, local, version_a = self.create_remote_and_clone(root)
-            version_b = self.advance_remote(seed)
-            metadata_path = self.write_metadata(local, remote, version_a)
-            source = self.source_for(local, metadata_path)
-
-            with mock.patch(
-                "scripts.agent_skill_updater._remove_transaction_tree",
-                side_effect=updater.AgentSkillUpdaterError("cleanup failed"),
-            ):
-                result = updater.apply_observed_update(source, _git_observation(source))
-
-            self.assertEqual(result.status, "error")
-            self.assertEqual(result.installed_state, "committed")
-            self.assertTrue(result.applied)
-            self.assertEqual(result.action, "fast_forwarded")
-            self.assertIsNotNone(result.cleanup_residue)
-            self.assertEqual(run_git(local, "rev-parse", "HEAD"), version_b)
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            self.assertEqual(metadata["installedBaseVersion"], version_b)
-            self.assertEqual(len(list(local.parent.glob(".demo.transaction-*"))), 1)
 
     def test_committed_git_recovery_survives_partially_removed_metadata_evidence(self):
         import scripts.agent_skill_updater as updater
@@ -2354,7 +2333,7 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
                 "pack-b\n",
             )
             self.assertTrue((local / ".git").exists())
-            self.assertEqual(list(local.parent.glob(".demo-pack.git-update-*")), [])
+            self.assertEqual(list(local.parent.glob(".demo-pack.transaction-*")), [])
             metadata = json.loads((local / ".openskills.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["installedBaseVersion"], version_b)
 
@@ -2464,7 +2443,7 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             probe = probe_git_worktree(source)
             self.assertEqual(probe.relation, "behind")
             self.assertTrue(probe.working_tree_dirty)
-            result = updater.apply_observed_update(source, _git_observation(source))
+            result = updater.apply_observed_update(source, _git_observation(source, probe=probe))
             self.assertEqual(result.status, "error")
             self.assertIn("refusing automatic fast-forward", result.error_message)
 
@@ -2491,7 +2470,7 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             self.assertEqual(probe.relation, "behind")
             self.assertTrue(probe.working_tree_dirty)
             self.assertEqual(probe.ignored_conflicts, ("ignored.txt",))
-            result = updater.apply_observed_update(source, _git_observation(source))
+            result = updater.apply_observed_update(source, _git_observation(source, probe=probe))
             self.assertEqual(result.status, "error")
             self.assertIn("Ignored paths would be overwritten", result.error_message)
 
@@ -2553,7 +2532,7 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             diverged = probe_git_worktree(source)
             self.assertEqual(diverged.relation, "diverged")
             self.assertEqual(diverged.status, "error")
-            outcome = updater.apply_observed_update(source, _git_observation(source))
+            outcome = updater.apply_observed_update(source, _git_observation(source, probe=diverged))
             self.assertEqual(outcome.status, "error")
             self.assertEqual(outcome.installed_state, "unchanged")
             self.assertIn("diverged", outcome.error_message)
@@ -2875,7 +2854,8 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            remote, _, local, version_a = self.create_remote_and_clone(root)
+            remote = root / "remote.git"
+            local, version_a = self.create_local_worktree(root, str(remote))
             metadata_path = self.write_metadata(local, remote, version_a)
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             metadata["repoUrl"] = "https://github.com/example/wrong-repository"
@@ -2927,17 +2907,13 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            _, _, local, _ = self.create_remote_and_clone(root)
+            origin_url = "https://SECRET_TOKEN@github.com/example/demo.git"
+            local, version_a = self.create_local_worktree(root, origin_url)
+            run_git(local, "update-ref", "refs/remotes/origin/main", version_a)
+            run_git(local, "branch", "--set-upstream-to", "origin/main")
             (local / "local-only.txt").write_text("ahead\n", encoding="utf-8")
             run_git(local, "add", "local-only.txt")
             run_git(local, "commit", "-m", "local ahead")
-            run_git(
-                local,
-                "remote",
-                "set-url",
-                "origin",
-                "https://SECRET_TOKEN@github.com/example/demo.git",
-            )
 
             entry = sync_registry(local.parent)["entries"]["demo"]
 
@@ -3307,9 +3283,14 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             ):
                 result = updater.apply_observed_update(source, _git_observation(source))
 
+            self.assertEqual(result.status, "error")
             self.assertEqual(result.installed_state, "committed")
             self.assertTrue(result.applied)
+            self.assertEqual(result.action, "fast_forwarded")
+            self.assertIsNotNone(result.cleanup_residue)
             self.assertEqual(run_git(local, "rev-parse", "HEAD"), version_b)
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self.assertEqual(metadata["installedBaseVersion"], version_b)
             self.assertEqual((local / "ignored.txt").read_text(encoding="utf-8"), "keep me\n")
             self.assertEqual(len(list(local.parent.glob(".demo.transaction-*"))), 1)
 
