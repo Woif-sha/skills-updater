@@ -10,7 +10,7 @@ python scripts/check_updates.py --skill <name> --json
 ```
 
 1. Match the user's scope exactly.
-2. Run the JSON command once; it already refreshes the registry.
+2. Run the JSON command. Apply the [retry policy](../SKILL.md#retry-policy) with `--skill <name>` for each eligible failed check. Use the final result for each entry.
 3. Report `up_to_date`, `update_available`, `local_only`, `unknown_version`, and `error` separately.
 4. If the selection includes `reverse-engineer-anything`, also follow the read-only check in [maintain-rea.md](maintain-rea.md).
 5. For an all-entry check, also follow [maintain-codegraph.md](maintain-codegraph.md) if CodeGraph is installed or registered.

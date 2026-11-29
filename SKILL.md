@@ -32,6 +32,12 @@ These are the single normative definitions for every route. Operation workflows 
 - **Provenance and no fallback** — every remotely managed entry requires explicit, consistent source, repository, subpath, mode, and version identity. Missing or contradictory identity is an error; never infer a repository, source type, branch, origin, installed base, or cached substitute.
 - **JSON** — JSON mode emits valid structured JSON for argument errors, operational failures, and success. Classify the structured result instead of treating an exit code as the result.
 
+## Retry Policy
+
+Retry transient connection failures and inconclusive read-only remote probes on the same entry, source, branch, and update method. Increase the delay between attempts and make at most three additional attempts per failed operation. Stop on success or a confirmed non-transient error such as denied access or invalid provenance.
+
+Before repeating an update, use its structured result and installed state to confirm it failed before mutation or rolled back completely. Report committed results as applied. If a journal remains, report its path and stop, preserving the journal and metadata for recovery. If retries are exhausted, report the attempt count and last error.
+
 ## Rule Priority
 
 `SKILL.md` → `rules/` → `workflows/` → `references/` → `README.md`.
