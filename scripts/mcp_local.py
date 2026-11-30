@@ -10,7 +10,7 @@ import shutil
 import stat
 import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -143,6 +143,23 @@ class Client:
         if read_config(updated, self.path) != expected:
             raise MaintenanceError(f"Cannot make a scoped edit to {self.path}")
         return updated
+
+
+def client_config_edits(clients, changes):
+    """Plan one replacement for each configuration file, including directory aliases."""
+    files = {}
+    for client in clients:
+        path = client.path.parent.resolve(strict=True) / client.path.name
+        original, registrations = files.setdefault(path, (client.raw, {}))
+        if original != client.raw:
+            raise MaintenanceError(f"Client configuration changed while reading registrations: {path}")
+        registrations.setdefault(client.key, client)
+
+    for path, (original, registrations) in files.items():
+        updated = original
+        for client in registrations.values():
+            updated = replace(client, raw=updated).with_settings(changes)
+        yield path, original, updated
 
 
 def edit_toml_table(text, table, fields, newline):

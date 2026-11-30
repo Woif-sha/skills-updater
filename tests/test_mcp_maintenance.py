@@ -12,6 +12,7 @@ import threading
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -20,7 +21,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from maintain_mcp import Plan, apply_dependencies, compare, dependency_scope, MaintenanceError, new_run
 from mcp_install import UpdateRun, cleanup, install_dependencies
-from mcp_local import Client
+from mcp_local import Client, load_clients
 from mcp_sources import Release
 from mcp_transfer import IdmDownload
 
@@ -227,6 +228,74 @@ class McpMaintenanceTests(unittest.TestCase):
         self.assertIn(b'JAVA_HOME = "D:\\\\jdk25"\n', updated)
         self.assertIn(b'tool_timeout_sec = 120\n', updated)
         self.assertEqual(updated.partition(b"[mcp_servers.other]")[2], raw.partition(b"[mcp_servers.other]")[2])
+
+    def test_dependency_update_publishes_shared_client_config_once(self):
+        for outcome in ("committed", "verification failed", "external edit"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                real = root / "workbuddy"
+                real.mkdir()
+                alias = root / "workbuddy-ai"
+                if sys.platform == "win32":
+                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(real)],
+                                   check=True, capture_output=True, timeout=10)
+                else:
+                    alias.symlink_to(real, target_is_directory=True)
+                config = real / "mcp.json"
+                alternate = alias / config.name
+                raw = b'{"servers":{"rea":{"command":"old"},"second":{"command":"old"}},"unrelated":true}\n'
+                config.write_bytes(raw)
+                server = SimpleNamespace(clients=load_clients({"clients": {
+                    "workbuddy-ai": {"path": str(alternate), "serverKey": "servers.rea"},
+                    "workbuddy": {"path": str(config), "serverKey": "servers.rea"},
+                    "second": {"path": str(alternate), "serverKey": "servers.second"},
+                }}))
+                target, staged = root / "new-node", root / "staged-node"
+                staged.mkdir()
+                (root / "run").mkdir()
+                operation = UpdateRun(root / "run")
+                external = raw.replace(b'"unrelated":true', b'"unrelated":false')
+
+                def event(phase, **_fields):
+                    if phase == "installed" and outcome == "external edit":
+                        alternate.write_bytes(external)
+
+                def verify():
+                    live = json.loads(alternate.read_bytes())
+                    self.assertEqual(live["servers"], {
+                        name: {"command": str(target / "node.exe")} for name in ("rea", "second")
+                    })
+                    self.assertTrue(live["unrelated"])
+                    if outcome == "verification failed":
+                        raise MaintenanceError("verification failed")
+
+                with ExitStack() as stack:
+                    stack.enter_context(patch("mcp_install.verify_payload"))
+                    stack.enter_context(patch.object(operation, "event", side_effect=event))
+                    if outcome != "committed":
+                        error = ("Client configuration changed during maintenance"
+                                 if outcome == "external edit" else outcome)
+                        stack.enter_context(self.assertRaisesRegex(MaintenanceError, error))
+                    install_dependencies({}, {"node": Release("22.23.5")}, {"node": root / "old-node"},
+                                         {}, server, operation, verify, prepared={"node": (target, staged)})
+
+                state = json.loads(operation.journal.read_text())
+                config_changes = [change for change in state["changes"] if "name" not in change]
+                if outcome == "external edit":
+                    self.assertEqual(config_changes, [])
+                    self.assertEqual(config.read_bytes(), external)
+                else:
+                    (change,) = config_changes
+                    self.assertEqual(Path(change["target"]), config)
+                    self.assertEqual(Path(change["backup"]).read_bytes(), raw)
+                if outcome == "committed":
+                    self.assertEqual(state["state"], "committed")
+                    self.assertTrue(target.is_dir())
+                else:
+                    self.assertEqual(state["state"], "rolled_back")
+                    self.assertFalse(target.exists())
+                    if outcome == "verification failed":
+                        self.assertEqual(alternate.read_bytes(), raw)
 
     def test_failed_verification_restores_live_binary_group(self):
         with tempfile.TemporaryDirectory() as temporary:

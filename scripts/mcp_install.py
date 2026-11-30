@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from queue import Empty, Queue
 
-from mcp_local import MaintenanceError, is_link, locate, properties, read_json, run, version_in
+from mcp_local import MaintenanceError, client_config_edits, is_link, locate, properties, read_json, run, version_in
 from mcp_transfer import extract_zip
 
 
@@ -313,15 +313,12 @@ def install_dependencies(entries, updates, paths, files, server, operation, veri
     settings = config_overrides(targets, entries)
     node = str(targets["node"] / "node.exe") if "node" in targets else None
     variables = owned_user_environment(settings, entries, paths)
-    proposed = []
-    for client in server.clients.values():
-        changes = {}
-        if settings:
-            changes["env"] = settings
-        if node:
-            changes["command"] = node
-        if changes:
-            proposed.append((client, client.with_settings(changes)))
+    changes = {}
+    if settings:
+        changes["env"] = settings
+    if node:
+        changes["command"] = node
+    proposed = list(client_config_edits(server.clients.values(), changes)) if changes else []
     backups = operation.path / "config"
     if proposed:
         backups.mkdir()
@@ -346,15 +343,15 @@ def install_dependencies(entries, updates, paths, files, server, operation, veri
             binaries.append((target, previous, staged[name]))
             staged[name].rename(target)
             operation.event("installed", name=name, version=updates[name].version)
-        for client, updated in proposed:
-            if client.path.read_bytes() != client.raw:
-                raise MaintenanceError(f"Client configuration changed during maintenance: {client.path}")
-            backup = backups / f"{client.name}{client.path.suffix}"
-            write_atomic(backup, client.raw)
-            operation.state["changes"].append({"target": str(client.path), "backup": str(backup)})
+        for index, (path, original, updated) in enumerate(proposed):
+            if path.read_bytes() != original:
+                raise MaintenanceError(f"Client configuration changed during maintenance: {path}")
+            backup = backups / f"{index}-{path.name}"
+            write_atomic(backup, original)
+            operation.state["changes"].append({"target": str(path), "backup": str(backup)})
             operation.save()
-            documents.append((client, updated))
-            write_atomic(client.path, updated)
+            documents.append((path, original, updated))
+            write_atomic(path, updated)
         for variable, previous, desired, value_type in variables:
             operation.state["changes"].append({
                 "user_environment": variable, "previous": previous, "target": desired, "type": value_type,
@@ -367,12 +364,12 @@ def install_dependencies(entries, updates, paths, files, server, operation, veri
         try:
             for variable, previous, desired, value_type in reversed(environment_changes):
                 set_user_environment(variable, desired, previous, value_type)
-            for client, updated in reversed(documents):
-                current = client.path.read_bytes()
+            for path, original, updated in reversed(documents):
+                current = path.read_bytes()
                 if current == updated:
-                    write_atomic(client.path, client.raw)
-                elif current != client.raw:
-                    raise MaintenanceError(f"Configuration changed after publication: {client.path}")
+                    write_atomic(path, original)
+                elif current != original:
+                    raise MaintenanceError(f"Configuration changed after publication: {path}")
             for target, previous, payload in reversed(binaries):
                 if target.exists():
                     target.rename(payload)
