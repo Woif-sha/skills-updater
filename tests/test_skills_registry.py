@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +7,83 @@ from unittest import mock
 
 
 class SkillsRegistryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.version_info >= (3, 11), "REA inventory uses the MCP runtime")
+    def test_rea_bundle_records_owner_and_detects_drift_without_git(self):
+        from scripts.check_updates import _entry_to_skill_info
+        from scripts.skills_registry import load_registry, sync_registry
+        from scripts.update_agent_skills import _process_entry, publish_results
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            name = "reverse-engineer-anything"
+            skill = root / name
+            package = root / ".rea-package"
+            bundle = package / "skills" / name
+            metadata = {"source": "morluto/rea", "sourceType": "rea-bundled",
+                        "repoUrl": "https://github.com/morluto/rea", "subpath": f".agents/skills/{name}"}
+            for folder in (skill, bundle):
+                (folder / "references").mkdir(parents=True)
+                (folder / "SKILL.md").write_text(
+                    f'---\nname: {name}\nmetadata:\n  version: "63"\n---\n# REA\n', encoding="utf-8",
+                )
+                (folder / "references/guide.md").write_text("bundle guide", encoding="utf-8")
+            control = skill / ".openskills.json"
+            control.write_text(json.dumps(metadata), encoding="utf-8")
+            (skill / "SKILL.md.rea.backup").write_text("local backup", encoding="utf-8")
+
+            (package / "package.json").write_text(json.dumps({
+                "name": "rea-agents", "repository": metadata["repoUrl"], "version": "7.0.0",
+            }), encoding="utf-8")
+            launcher = package / "scripts/rea.mjs"
+            launcher.parent.mkdir()
+            launcher.touch()
+            config = root / ".client.json"
+            config.write_text(json.dumps({"servers": {"rea": {
+                "command": sys.executable, "args": [str(launcher), "mcp"],
+            }}}), encoding="utf-8")
+            (root / ".mcp-list.json").write_text(json.dumps({"version": 1, "entries": {"rea": {
+                "source": {"package": "rea-agents", "repository": metadata["repoUrl"]},
+                "installation": {"registeredLauncher": "codex"},
+                "clients": {"codex": {"path": str(config), "serverKey": "servers.rea"}},
+            }}}), encoding="utf-8")
+
+            with mock.patch("scripts.check_updates.fetch_source_remote_version") as check_git, mock.patch(
+                "scripts.update_agent_skills.fetch_source_remote_observation",
+            ) as update_git:
+                registry = sync_registry(root)
+                entry = registry["entries"][name]
+                self.assertEqual(entry["repoUrl"], metadata["repoUrl"])
+                self.assertEqual(entry["subpath"], metadata["subpath"])
+                self.assertEqual(entry["packageVersion"], "7.0.0")
+                self.assertEqual(entry["localVersion"], "63")
+                self.assertEqual(entry["bundledVersion"], "63")
+                self.assertIsNone(entry["installedBaseVersion"])
+                self.assertEqual(_entry_to_skill_info(entry).status.value, "up_to_date")
+                result = _process_entry(name, entry, check_only=False)
+                self.assertEqual((result["status"], result["applied"]), ("up_to_date", False))
+
+                result.update(status="error", local_version="62", error_message="pre-update observation")
+                with mock.patch("scripts.update_agent_skills.sync_registry", return_value=registry):
+                    publish_results([result])
+                self.assertEqual((result["status"], result["local_version"]), ("up_to_date", "63"))
+                self.assertEqual(load_registry(root)["entries"][name]["lastStatus"], "up_to_date")
+
+                (skill / "references/guide.md").write_text("locally edited guide", encoding="utf-8")
+                entry = sync_registry(root)["entries"][name]
+                self.assertEqual(_entry_to_skill_info(entry).status.value, "error")
+                result = _process_entry(name, entry, check_only=False)
+                self.assertEqual(result["status"], "error")
+                self.assertIn("guide.md", result["error_message"])
+
+                metadata["updatePolicy"] = "local-only"
+                control.write_text(json.dumps(metadata), encoding="utf-8")
+                config.unlink()
+                entry = sync_registry(root)["entries"][name]
+                self.assertEqual(_entry_to_skill_info(entry).status.value, "local_only")
+                self.assertEqual(_process_entry(name, entry, check_only=False)["action"], "skipped_local")
+                check_git.assert_not_called()
+                update_git.assert_not_called()
+
     def test_load_registry_rejects_unsupported_or_incomplete_schema(self):
         from scripts.agent_skill_updater import AgentSkillUpdaterError
         from scripts.skills_registry import REGISTRY_FILENAME, load_registry

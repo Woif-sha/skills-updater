@@ -21,6 +21,7 @@ if __package__:
         detect_skill_entry_type,
         get_agent_skills_dir,
         is_git_worktree_skill,
+        iter_skill_payload_files,
         normalize_git_commit,
         recover_updates,
         same_git_commit,
@@ -38,6 +39,7 @@ else:
         detect_skill_entry_type,
         get_agent_skills_dir,
         is_git_worktree_skill,
+        iter_skill_payload_files,
         normalize_git_commit,
         recover_updates,
         same_git_commit,
@@ -49,6 +51,8 @@ else:
 
 REGISTRY_FILENAME = ".skills-list.json"
 REGISTRY_VERSION = 2
+REA_BUNDLED_MODE = "rea-bundled"
+REA_BUNDLED_SKILL = "reverse-engineer-anything"
 
 
 def get_registry_path(skills_root: Optional[Path] = None) -> Path:
@@ -256,6 +260,8 @@ def _build_skill_pack_entry(skill_path: Path, previous_entry: Optional[dict]) ->
 def _build_single_skill_entry(skill_path: Path, previous_entry: Optional[dict]) -> dict:
     metadata = _load_skill_metadata(skill_path)
     local_only = metadata.get("updatePolicy") == LOCAL_ONLY_UPDATE_POLICY
+    if not local_only and metadata.get("sourceType") == REA_BUNDLED_MODE:
+        return _build_rea_bundled_entry(skill_path, metadata)
     git_worktree = is_git_worktree_skill(skill_path)
     git_head = get_git_head_commit(skill_path) if git_worktree else None
     raw_repo_url = metadata.get("repoUrl")
@@ -366,6 +372,74 @@ def _build_single_skill_entry(skill_path: Path, previous_entry: Optional[dict]) 
     if metadata_error:
         entry["metadataError"] = metadata_error
     return entry
+
+
+def _build_rea_bundled_entry(skill_path: Path, metadata: dict) -> dict:
+    entry = {
+        "name": skill_path.name,
+        "entryType": "single-skill",
+        "path": str(skill_path),
+        "source": metadata.get("source"),
+        "repoUrl": sanitize_repo_url(metadata["repoUrl"]) if metadata.get("repoUrl") else None,
+        "subpath": metadata.get("subpath"),
+        "sourceType": REA_BUNDLED_MODE,
+        "updateMode": REA_BUNDLED_MODE,
+        "updatePolicy": None,
+        "managed": False,
+        "installedBaseVersion": None,
+        "localVersion": None,
+        "remoteVersion": None,
+    }
+    try:
+        _verify_rea_bundle(skill_path, entry)
+    except (ImportError, AgentSkillUpdaterError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        entry["metadataError"] = str(exc)
+    return entry
+
+
+def _verify_rea_bundle(skill_path: Path, entry: dict) -> None:
+    if (skill_path.name != REA_BUNDLED_SKILL or entry["subpath"] != f".agents/skills/{REA_BUNDLED_SKILL}"
+            or not entry["repoUrl"] or not entry["source"] or os.path.lexists(skill_path / ".git")):
+        raise AgentSkillUpdaterError("Invalid provenance for the REA bundled Skill.")
+    if __package__:
+        from .mcp_local import read_json, server_installation
+    else:
+        from mcp_local import read_json, server_installation
+
+    installed = {file.relative_to(skill_path): file for file in iter_skill_payload_files(skill_path)}
+    entry["localVersion"] = _bundled_skill_version(installed[Path("SKILL.md")])
+    registry = skill_path.parent / ".mcp-list.json"
+    if _is_filesystem_link(registry) or not registry.is_file():
+        raise AgentSkillUpdaterError(f"REA ownership requires a regular MCP registry: {registry}")
+    owner = read_json(registry)["entries"]["rea"]
+    if not _repo_urls_match(entry["repoUrl"], owner["source"]["repository"]):
+        raise AgentSkillUpdaterError("REA Skill provenance disagrees with the configured REA repository.")
+    server = server_installation("rea", owner)
+    bundle = server.package / "skills" / REA_BUNDLED_SKILL
+    entry["packageVersion"] = server.version
+    packaged = {file.relative_to(bundle): file for file in iter_skill_payload_files(bundle)}
+    if Path("SKILL.md") not in packaged:
+        raise AgentSkillUpdaterError(f"REA package is missing its bundled SKILL.md: {bundle}")
+    entry["bundledVersion"] = _bundled_skill_version(packaged[Path("SKILL.md")])
+    for relative, file in packaged.items():
+        if relative not in installed or installed[relative].read_bytes() != file.read_bytes():
+            raise AgentSkillUpdaterError(f"Installed Skill differs from REA {server.version} bundle: {relative}")
+
+
+def _bundled_skill_version(path: Path) -> str:
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    if lines and lines[0] == "---":
+        metadata = False
+        for line in lines[1:]:
+            if line == "---":
+                break
+            if line and not line[0].isspace():
+                metadata = line.rstrip() == "metadata:"
+            elif metadata and line.lstrip().startswith("version:"):
+                version = line.partition(":")[2].strip().strip("\"'")
+                if version:
+                    return version
+    raise AgentSkillUpdaterError(f"REA Skill metadata.version is missing: {path}")
 
 
 def _required_metadata_error(

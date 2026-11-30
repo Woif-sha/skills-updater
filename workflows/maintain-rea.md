@@ -6,6 +6,8 @@ The configured client launchers establish ownership of the REA npm installation.
 
 The version of the actual REA npm installation determines the JADX pin and its Ghidra compatibility. The selected Ghidra version determines the JDK range. Recheck the related REA providers before activating a new Java path. Coordinate any nvm change with the npm prefix used by CodeGraph. Verify the configured launchers and Skill copies, then verify the live connections after the clients reconnect.
 
+For inventory, the shared copy can declare `sourceType: "rea-bundled"` in `.openskills.json` with `source`, `repoUrl` and the repository subpath `.agents/skills/reverse-engineer-anything`. The registry reads the Skill version from `metadata.version` and validates the installed files against the registered package. REA owns any refresh of the payload.
+
 ## Refresh Only The Bundled Skill
 
 For an explicit Skill-only refresh, resolve the REA package from its configured launcher and verify its ownership. From that same installation, preview `rea setup --skill-client CLIENT --dry-run --json`, then apply the reviewed scope with `--yes --json`. Verify the copies against the owning package. This route limits mutation to the selected existing Skill destinations.

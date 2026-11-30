@@ -21,7 +21,7 @@ if __package__:
         versions_match,
     )
     from .i18n import get_i18n, t
-    from .skills_registry import sync_registry, update_registry_entries
+    from .skills_registry import REA_BUNDLED_MODE, sync_registry, update_registry_entries
     from .skill_batch import batch_items
     from .stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio
 else:
@@ -36,7 +36,7 @@ else:
         versions_match,
     )
     from i18n import get_i18n, t  # noqa: E402
-    from skills_registry import sync_registry, update_registry_entries  # noqa: E402
+    from skills_registry import REA_BUNDLED_MODE, sync_registry, update_registry_entries  # noqa: E402
     from skill_batch import batch_items  # noqa: E402
     from stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio  # noqa: E402
 
@@ -58,7 +58,7 @@ class SkillInfo:
     entry_type: str
     source: str
     update_mode: str
-    installed_base_version: str
+    installed_base_version: Optional[str]
     local_version: str
     remote_version: Optional[str]
     status: UpdateStatus
@@ -172,8 +172,8 @@ def _entry_to_skill_info(entry: dict) -> SkillInfo:
     entry_type = entry["entryType"]
     repo_url = entry.get("repoUrl")
     local_version = entry.get("localVersion") or "unknown"
-    installed_base_version = entry.get("installedBaseVersion") or "unknown"
     update_mode = entry["updateMode"]
+    installed_base_version = None if update_mode == REA_BUNDLED_MODE else entry.get("installedBaseVersion") or "unknown"
     source = entry.get("source") or repo_url or "unknown"
     managed = bool(entry.get("managed"))
 
@@ -207,7 +207,7 @@ def _entry_to_skill_info(entry: dict) -> SkillInfo:
             managed=managed,
         )
 
-    if not repo_url or not managed:
+    if update_mode == REA_BUNDLED_MODE or not repo_url or not managed:
         return SkillInfo(
             name=name,
             entry_type=entry_type,
@@ -216,7 +216,7 @@ def _entry_to_skill_info(entry: dict) -> SkillInfo:
             installed_base_version=installed_base_version,
             local_version=local_version,
             remote_version=None,
-            status=UpdateStatus.UNKNOWN_VERSION,
+            status=UpdateStatus.UP_TO_DATE if update_mode == REA_BUNDLED_MODE else UpdateStatus.UNKNOWN_VERSION,
             install_path=entry["path"],
             managed=managed,
         )

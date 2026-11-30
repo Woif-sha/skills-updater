@@ -17,6 +17,7 @@ Read this only when repairing or reviewing the updater. [SKILL.md](../SKILL.md#c
 ## Provenance State Reduction
 
 - A non-Git folder with missing provenance remains unmanaged and `unknown_version`; it is not silently treated as a remote Skill.
+- `sourceType: "rea-bundled"` records the repository and subpath of the installed REA Skill. Resolve its owner from the registered REA launcher and verify the bundle files before reporting the Skill as up to date. The Git batch leaves its payload to REA.
 - A remotely managed root Git worktree or skill pack without complete canonical provenance is `error`, because its origin and update branch must never be inferred.
 - Derive management and mode from validated on-disk metadata once, then pass that result forward instead of reconstructing identity in callers.
 

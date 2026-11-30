@@ -26,7 +26,7 @@ if __package__:
         versions_match,
     )
     from .i18n import get_i18n, t
-    from .skills_registry import sync_registry, update_registry_entries
+    from .skills_registry import REA_BUNDLED_MODE, sync_registry, update_registry_entries
     from .skill_batch import batch_items
     from .stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio
 else:
@@ -46,7 +46,7 @@ else:
         versions_match,
     )
     from i18n import get_i18n, t  # noqa: E402
-    from skills_registry import sync_registry, update_registry_entries  # noqa: E402
+    from skills_registry import REA_BUNDLED_MODE, sync_registry, update_registry_entries  # noqa: E402
     from skill_batch import batch_items  # noqa: E402
     from stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio  # noqa: E402
 
@@ -192,7 +192,7 @@ def _process_entry(name, entry, check_only):
             item["action"] = "skipped_local"
             return item
 
-        if check_only or probe.status == "error":
+        if check_only or probe.status == "error" or entry.get("updateMode") == REA_BUNDLED_MODE:
             return item
 
         if probe.status == "unknown_version":
@@ -240,6 +240,9 @@ def publish_results(payload):
             refreshed_entry = refreshed_registry["entries"].get(item["name"])
             if refreshed_entry is None:
                 continue
+            if item.get("update_mode") == refreshed_entry.get("updateMode") == REA_BUNDLED_MODE:
+                # The owning package may have changed in the software lane.
+                item.update(_process_entry(item["name"], refreshed_entry, check_only=True))
             fields: dict[str, object] = {
                 "remoteVersion": item.get("remote_version"),
                 "lastStatus": item["status"],
@@ -315,6 +318,8 @@ def _probe_entry(entry: dict) -> EntryProbe:
         return EntryProbe("error", local_version, None, str(metadata_error))
     if entry.get("updatePolicy") == LOCAL_ONLY_UPDATE_POLICY:
         return EntryProbe("local_only", local_version, None)
+    if entry.get("updateMode") == REA_BUNDLED_MODE:
+        return EntryProbe("up_to_date", local_version, None)
     if not repo_url or not entry.get("managed"):
         return EntryProbe("unknown_version", local_version, None)
     try:
