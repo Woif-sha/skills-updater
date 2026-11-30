@@ -10,15 +10,15 @@ import re
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
 
 from agent_skill_updater import AgentSkillUpdaterError, skill_update_lock
 from mcp_install import (
-    UpdateRun, cleanup, clear_staging, install_dependencies, read_journals,
+    UpdateRun, cleanup, clear_staging, emit_event, install_dependencies, read_journals,
     registered_environment_paths, stage_dependency, verify_mcp, write_atomic,
 )
 from mcp_local import (
@@ -35,6 +35,7 @@ PRODUCTS = {
     "jdk": "adoptium", "jadx": "rea-release-metadata", "adb": "android-sdk-repository",
     "apktool": "github-releases",
 }
+MCP_SERVERS = ("rea", "codegraph")
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, AgentSkillUpdaterError)
 NPM_REGISTRY = "https://registry.npmjs.org/"
 
@@ -99,7 +100,9 @@ def dependency_scope(entries, target):
 
     for name in entries if target is None else (target,):
         visit(name, set())
-    return selected
+    if target in MCP_SERVERS:
+        return {target}
+    return selected & set(MCP_SERVERS) if target is None else selected
 
 
 def rea_local_only(registry):
@@ -136,7 +139,7 @@ class Plan:
 def build_plan(entries, scope, local_only):
     plan = Plan()
     requires_rea = bool(scope - {"codegraph"})
-    for name in ("rea", "codegraph"):
+    for name in MCP_SERVERS:
         if ((name == "rea" and (not requires_rea or local_only))
                 or (name == "codegraph" and name not in scope)
                 or entries.get(name, {}).get("updatePolicy") == "local-only"):
@@ -165,9 +168,11 @@ def build_plan(entries, scope, local_only):
                 local, path = server.version, server.package
             else:
                 local, path = dependency_installation(name, entries[name], rea)
+            emit_event("checking_release", name=name, local_version=local)
             release = resolve_release(
                 name, entries, local, rea_root=rea.package if rea else None,
                 ghidra_release=ghidra_target, ghidra_root=ghidra_path,
+                on_retry=lambda **fields: emit_event("release_retry", name=name, **fields),
             )
             return compare(name, local, path, release), path, release
         except NotInstalled as exc:
@@ -332,21 +337,26 @@ def apply_server(name, entries, plan, root, skills_root=None):
     current_owner = server_installation(name, entries[name])
     if (current_owner.package != before.package or current_owner.version != before.version
             or current_owner.start != before.start
-            or any(client.path.read_bytes() != client.raw for client in before.clients.values())):
+            or {key: (client.path, client.settings) for key, client in current_owner.clients.items()}
+            != {key: (client.path, client.settings) for key, client in before.clients.items()}):
         raise MaintenanceError(f"{name} installation or registration changed after the update check")
+    before = current_owner
     if name == "rea" and not release.node_engine:
         raise MaintenanceError(f"REA {expected} did not publish a Node engine requirement")
     if name == "rea":
-        node = plan.rows.get("node", {}).get("local_version")
-        if not node or not node_engine_accepts(node, release.node_engine):
-            raise MaintenanceError(f"REA {expected} requires Node {release.node_engine}")
+        node, _ = dependency_installation("node", entries["node"], before)
+        if not node_engine_accepts(node, release.node_engine):
+            row.update(status="blocked", error_message=(
+                f"REA {expected} requires Node {release.node_engine}; installed Node is {node}"
+            ))
+            return
     if name == "codegraph":
         verify_codegraph_prefix(before)
     with new_run(root, (row,)) as operation:
         cache = os.environ.get("LOCALAPPDATA")
         npm_logs = set((Path(cache) / "npm-cache/_logs").glob("*-debug-0.log")) if cache else set()
         snapshots = codegraph_snapshots(before, operation) if name == "codegraph" else ()
-        operation.event("installing", name=name, version=expected)
+        operation.event("installing", name=name, version=expected, log_path=str(operation.log))
         operation.state_is("applying")
         env = before.environment({"npm_config_registry": NPM_REGISTRY})
         if name == "rea":
@@ -374,11 +384,11 @@ def apply_server(name, entries, plan, root, skills_root=None):
                                          env=current.environment(), timeout=90))
             if applied.get("status") != "ready":
                 raise MaintenanceError(f"REA Skill setup returned {applied.get('status')}")
+        operation.event("verifying_mcp", name=name, version=expected)
         verify_mcp(current, current.version)
         record_displacements(name, before.package, output + "\n" + read_npm_log_update(npm_logs, before.package), operation)
         operation.state_is("committed")
         operation.event("verified", name=name, version=current.version)
-        return current
 
 
 def prepare_assets(updates):
@@ -425,7 +435,7 @@ def dependency_groups(names):
     return {name: group for group in groups for name in group}
 
 
-def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, rea_error=False, idm=None):
+def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, idm=None):
     updates = {
         name: plan.releases[name] for name, row in plan.rows.items()
         if name not in {"rea", "codegraph"} and row["status"] == "update_available"
@@ -434,8 +444,8 @@ def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, r
     if plan.rows.get("jdk", {}).get("status") in {"error", "not_installed", "local_only"}:
         java_unresolved = java_unresolved or bool(updates.keys() & JAVA_PROVIDERS)
     for name in tuple(updates):
-        if (rea_error and name != "adb") or (java_unresolved and name in JAVA_PROVIDERS):
-            plan.rows[name].update(status="blocked", error_message="An authoritative REA or Java dependency is unresolved")
+        if java_unresolved and name in JAVA_PROVIDERS:
+            plan.rows[name].update(status="blocked", error_message="An authoritative Java dependency is unresolved")
             del updates[name]
     if not updates:
         return
@@ -531,64 +541,85 @@ def registration_paths(entries):
     return paths
 
 
-def update(entries, scope, local_only, root, concurrency, concurrent_assets, skills_root=None, *, idm=None):
-    if os.path.lexists(root) and (is_link(root) or not root.is_dir()):
-        raise MaintenanceError(f"Unsafe software maintenance directory: {root}")
-    with skill_update_lock(root):
-        check_active_journal(root)
-        plan = build_plan(entries, scope, local_only)
-        for row in plan.rows.values():
-            row.update(action="none", applied=False)
-        dependency_names = scope - {"rea", "codegraph"}
-        dependency_errors = any(plan.rows[name]["status"] == "error" for name in dependency_names)
-        rea_error = plan.rows.get("rea", {}).get("status") == "error"
-        if plan.rows.get("rea", {}).get("status") == "update_available" and dependency_errors:
-            plan.rows["rea"].update(status="blocked", error_message="Resolve REA dependency group errors first")
-        if plan.rows.get("rea", {}).get("status") == "update_available":
-            try:
-                current = apply_server("rea", entries, plan, root, skills_root)
-                plan.servers["rea"] = current
-                dependency_names = scope - {"rea", "codegraph"}
-                refreshed = build_plan(entries, dependency_names, local_only)
-                for name, row in refreshed.rows.items():
-                    plan.rows[name] = {**row, "action": "none", "applied": False}
-                plan.releases.update(refreshed.releases)
-                plan.paths.update(refreshed.paths)
-            except ERRORS as exc:
-                plan.rows["rea"].update(status="error", error_message=str(exc))
-                rea_error = True
-        try:
-            check_active_journal(root)
-            apply_dependencies(entries, plan, root, concurrency, concurrent_assets, rea_error=rea_error, idm=idm)
-        except ERRORS as exc:
-            for name in dependency_names:
-                if plan.rows[name]["status"] == "update_available":
-                    plan.rows[name].update(status="error", error_message=str(exc))
-        if plan.rows.get("codegraph", {}).get("status") == "update_available":
-            try:
-                check_active_journal(root)
-                apply_server("codegraph", entries, plan, root)
-            except ERRORS as exc:
-                plan.rows["codegraph"].update(status="error", error_message=str(exc))
-        if root.exists():
-            try:
-                check_active_journal(root)
-                if any(data["retired"] for _, data in read_journals(root)):
-                    def report_cleanup(phase, **fields):
-                        print(json.dumps({"phase": phase, **fields}), file=sys.stderr, flush=True)
-                        if phase == "recycled":
-                            plan.rows[fields["name"]].setdefault("recycled", []).append(fields["path"])
+def rea_policy(entries, registry):
+    return entries.get("rea", {}).get("updatePolicy") == "local-only" or rea_local_only(registry)
 
-                    pending = cleanup(
-                        root, entries, registration_paths(entries),
-                        {name for name in scope if plan.rows[name]["status"] not in {"local_only", "error"}},
-                        report_cleanup,
-                    )
-                    for item in pending:
-                        plan.rows[item["name"]].setdefault("cleanup_pending", []).append(item)
-            except ERRORS as exc:
-                plan.rows["__cleanup__"] = result("__cleanup__", "error", error=str(exc), applied=False)
-        return list(plan.rows.values())
+
+@contextmanager
+def software_transaction(root):
+    # The registered servers can share both the global npm prefix and client configuration files.
+    with skill_update_lock(root, wait=2100):
+        check_active_journal(root)
+        yield
+
+
+def maintain_server(name, entries, registry, root):
+    started = time.monotonic()
+    emit_event("checking", name=name)
+    row = result(name, "error")
+    try:
+        plan = build_plan(entries, {name}, name == "rea" and rea_policy(entries, registry))
+        row = plan.rows[name]
+        if root is not None:
+            row.update(action="none", applied=False)
+        if root is not None and row["status"] == "update_available":
+            emit_event("waiting_for_install_lock", name=name, version=row["remote_version"])
+            with software_transaction(root):
+                if name == "rea" and rea_policy(entries, registry):
+                    row = result(name, "local_only", action="none", applied=False)
+                else:
+                    apply_server(name, entries, plan, root, registry.parent)
+        elif name == "rea" and row["status"] == "up_to_date":
+            emit_event("verifying_mcp", name=name, version=row["local_version"])
+            verify_mcp(plan.servers[name], row["local_version"])
+    except ERRORS as exc:
+        row.update(status="error", error_message=str(exc))
+    emit_event("software_result", **row, elapsed_seconds=round(time.monotonic() - started, 2))
+    return row
+
+
+def maintain_software(entries, scope, registry, root, concurrency, concurrent_assets, *, idm=None):
+    if root is not None and os.path.lexists(root) and (is_link(root) or not root.is_dir()):
+        raise MaintenanceError(f"Unsafe software maintenance directory: {root}")
+    names = [name for name in MCP_SERVERS if name in scope]
+    if names:
+        with ThreadPoolExecutor(max_workers=len(names)) as workers:
+            tasks = [workers.submit(maintain_server, name, entries, registry, root) for name in names]
+            completed = {}
+            for task in as_completed(tasks):
+                row = task.result()
+                completed[row["name"]] = row
+        rows = {name: completed[name] for name in names}
+    elif scope:
+        with software_transaction(root) if root is not None else nullcontext():
+            plan = build_plan(entries, scope, rea_policy(entries, registry))
+            rows = plan.rows
+            if root is not None:
+                for row in rows.values():
+                    row.update(action="none", applied=False)
+                try:
+                    apply_dependencies(entries, plan, root, concurrency, concurrent_assets, idm=idm)
+                except ERRORS as exc:
+                    for row in rows.values():
+                        if row["status"] == "update_available":
+                            row.update(status="error", error_message=str(exc))
+    else:
+        rows = {}
+    if root is not None and root.exists() and scope:
+        try:
+            with software_transaction(root):
+                eligible = {name for name in rows if rows[name]["status"] not in {"local_only", "error"}}
+                if any(item["name"] in eligible for _, data in read_journals(root) for item in data["retired"]):
+                    def report_cleanup(phase, **fields):
+                        emit_event(phase, **fields)
+                        if phase == "recycled":
+                            rows[fields["name"]].setdefault("recycled", []).append(fields["path"])
+
+                    for item in cleanup(root, entries, registration_paths(entries), eligible, report_cleanup):
+                        rows[item["name"]].setdefault("cleanup_pending", []).append(item)
+        except ERRORS as exc:
+            rows["__cleanup__"] = result("__cleanup__", "error", error=str(exc), applied=False)
+    return list(rows.values())
 
 
 def cli(argv=None):
@@ -608,18 +639,12 @@ def cli(argv=None):
         else:
             entries, concurrency, concurrent_assets, idm = read_registry(args.registry)
             scope = dependency_scope(entries, args.entry)
-            local_only = bool(scope - {"codegraph"}) and (
-                entries.get("rea", {}).get("updatePolicy") == "local-only"
-                or rea_local_only(args.registry)
-            )
-            if args.operation == "check":
-                rows = list(build_plan(entries, scope, local_only).rows.values())
-            else:
+            root = None
+            if args.operation == "update":
                 if os.name != "nt":
                     raise MaintenanceError("Software installation is currently supported on Windows")
                 root = args.registry.parent.parent / "mcp-maintenance"
-                rows = update(entries, scope, local_only, root, concurrency, concurrent_assets,
-                              args.registry.parent, idm=idm)
+            rows = maintain_software(entries, scope, args.registry, root, concurrency, concurrent_assets, idm=idm)
     except ERRORS as exc:
         rows = [result("__maintenance__", "error", error=str(exc))]
     if args.json:

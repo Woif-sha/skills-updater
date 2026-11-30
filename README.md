@@ -88,7 +88,7 @@ python "$updater\update_agent_skills.py" --check-only --json
 python "$updater\maintain_all.py" update --json
 python "$updater\update_agent_skills.py" --skill zotero-paper-updater --json
 
-# 检查名单内的软件或更新 REA 及它的依赖
+# 检查已注册的 MCP 服务或更新 REA
 python "$updater\maintain_mcp.py" check --json
 python "$updater\maintain_mcp.py" update --entry rea --json
 

@@ -6,13 +6,13 @@ import heapq
 import json
 import sys
 import time
-from collections import defaultdict, deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 
 class RetryLater(Exception):
@@ -22,6 +22,11 @@ class RetryLater(Exception):
         self.attempt = attempt
 
 
+class ObservationPending(Exception):
+    def __init__(self, completed):
+        self.completed = completed
+
+
 @dataclass
 class Observation:
     attempts: int = 0
@@ -29,23 +34,28 @@ class Observation:
     completed: bool = False
     value: object = None
     error: Exception | None = None
+    in_flight: Future | None = None
 
 
 class NetworkBatch:
     def __init__(self, directory: Path):
         self.directory = directory
         self.observations = {}
+        self.lock = Lock()
 
     def request(self, key, operation, transient_error, terminal_error):
-        observation = self.observations.setdefault(key, Observation())
-        if observation.completed:
-            if observation.error is not None:
-                raise observation.error
-            return observation.value
-        if observation.ready_at > time.monotonic():
-            raise RetryLater(observation.ready_at, observation.attempts, observation.error)
-
-        observation.attempts += 1
+        with self.lock:
+            observation = self.observations.setdefault(key, Observation())
+            if observation.in_flight is not None:
+                raise ObservationPending(observation.in_flight)
+            if observation.completed:
+                if observation.error is not None:
+                    raise observation.error
+                return observation.value
+            if observation.ready_at > time.monotonic():
+                raise RetryLater(observation.ready_at, observation.attempts, observation.error)
+            observation.attempts += 1
+            observation.in_flight = Future()
         try:
             observation.value = operation()
         except transient_error as error:
@@ -64,28 +74,22 @@ class NetworkBatch:
             observation.completed = True
             observation.error = error
             raise
-        observation.completed = True
-        observation.error = None
-        return observation.value
+        else:
+            observation.completed = True
+            observation.error = None
+            return observation.value
+        finally:
+            with self.lock:
+                observation.in_flight.set_result(None)
+                observation.in_flight = None
 
 
 ACTIVE_BATCH: ContextVar[NetworkBatch | None] = ContextVar("skill_network_batch", default=None)
 
 
-def item_group(name, entry):
-    repository = entry.get("repoUrl")
-    if (entry.get("updateMode") in {"snapshot", "git-generated"} and isinstance(repository, str)
-            and entry.get("updatePolicy") != "local-only" and not entry.get("metadataError")):
-        return ("repository", repository.rstrip("/").removesuffix(".git").casefold())
-    return ("entry", name)
-
-
 def batch_items(items, process, *, report=False, workers=4):
-    """Apply one attempt per source lane. Delayed retries release their worker."""
-    groups = defaultdict(deque)
-    for name, entry in items:
-        groups[item_group(name, entry)].append((name, entry))
-    if not groups:
+    """Schedule each Skill independently and share in-flight source requests."""
+    if not items:
         return {}
 
     def emit(phase, **fields):
@@ -93,9 +97,10 @@ def batch_items(items, process, *, report=False, workers=4):
             print(json.dumps({"phase": phase, **fields}, ensure_ascii=False), file=sys.stderr, flush=True)
 
     sequence = count()
-    ready = [(0, next(sequence), group) for group in groups]
+    ready = [(0, next(sequence), item) for item in items]
     heapq.heapify(ready)
     active = {}
+    blocked = {}
     output = {}
 
     with TemporaryDirectory(prefix="skills-updater-batch-") as directory:
@@ -110,27 +115,37 @@ def batch_items(items, process, *, report=False, workers=4):
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             emit("skill_batch_started", total=len(items))
-            while ready or active:
+            while ready or active or blocked:
                 while ready and len(active) < workers and ready[0][0] <= time.monotonic():
-                    _, _, group = heapq.heappop(ready)
-                    name, entry = groups[group][0]
-                    active[pool.submit(attempt, name, entry)] = group
+                    _, _, item = heapq.heappop(ready)
+                    name, entry = item
+                    emit("skill_started", name=name)
+                    active[pool.submit(attempt, name, entry)] = item
                 delay = max(0, ready[0][0] - time.monotonic()) if ready and len(active) < workers else None
-                if not active:
+                if not active and not blocked:
                     time.sleep(delay)
                     continue
-                completed, _ = wait(active, timeout=delay, return_when=FIRST_COMPLETED)
+                completed, _ = wait(active.keys() | blocked.keys(), timeout=delay, return_when=FIRST_COMPLETED)
                 for task in completed:
-                    group = active.pop(task)
-                    name, _ = groups[group][0]
+                    if task in blocked:
+                        for item in blocked.pop(task):
+                            heapq.heappush(ready, (0, next(sequence), item))
+                        continue
+                    item = active.pop(task)
+                    name, _ = item
                     try:
                         output[name] = task.result()
+                    except ObservationPending as pending:
+                        blocked.setdefault(pending.completed, []).append(item)
+                        emit("skill_waiting_for_source", name=name)
                     except RetryLater as retry:
-                        heapq.heappush(ready, (retry.ready_at, next(sequence), group))
-                        emit("skill_retry", name=name, attempt=retry.attempt + 1, error=str(retry))
+                        heapq.heappush(ready, (retry.ready_at, next(sequence), item))
+                        emit("skill_retry", name=name, attempt=retry.attempt + 1, error_message=str(retry),
+                             retry_in_seconds=round(max(0, retry.ready_at - time.monotonic()), 2))
                     else:
-                        groups[group].popleft()
-                        if groups[group]:
-                            heapq.heappush(ready, (0, next(sequence), group))
-                        emit("skill_result", name=name, completed=len(output), total=len(items))
+                        row = output[name]
+                        fields = {key: row[key] for key in ("status", "action", "error_message",
+                                                           "diagnostic_journal", "intervention_record")
+                                  if isinstance(row, dict) and key in row}
+                        emit("skill_result", name=name, completed=len(output), total=len(items), **fields)
     return output

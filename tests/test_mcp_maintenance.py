@@ -19,7 +19,10 @@ from zipfile import ZipFile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from maintain_mcp import Plan, apply_dependencies, compare, dependency_scope, MaintenanceError, new_run
+from maintain_mcp import (
+    MaintenanceError, Plan, apply_dependencies, apply_server, compare, dependency_scope,
+    maintain_software, new_run, result,
+)
 from mcp_install import UpdateRun, cleanup, install_dependencies
 from mcp_local import Client, load_clients
 from mcp_sources import Release
@@ -75,6 +78,101 @@ class McpMaintenanceTests(unittest.TestCase):
         entries = {"rea": {"dependencies": ["jdk"]}, "jdk": {"dependencies": ["rea"]}}
         with self.assertRaisesRegex(MaintenanceError, "Dependency cycle"):
             dependency_scope(entries, None)
+
+    def test_routine_maintenance_skips_rea_dependencies(self):
+        entries = {"rea": {"dependencies": ["node", "ghidra"]}, "codegraph": {},
+                   "node": {}, "ghidra": {"dependencies": ["jdk"]}, "jdk": {}}
+        self.assertEqual(dependency_scope(entries, None), {"rea", "codegraph"})
+        self.assertEqual(dependency_scope(entries, "rea"), {"rea"})
+        self.assertEqual(dependency_scope(entries, "ghidra"), {"ghidra", "jdk"})
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()), patch(
+            "maintain_mcp.server_installation", side_effect=lambda name, _entry: SimpleNamespace(
+                version="1.0.0", package=Path(temporary) / name,
+            ),
+        ), patch("maintain_mcp.resolve_release", return_value=Release("1.0.0")) as resolve, patch(
+            "maintain_mcp.dependency_installation",
+        ) as dependency, patch("maintain_mcp.verify_mcp") as verify:
+            root = Path(temporary)
+            rows = maintain_software(entries, dependency_scope(entries, None), root / ".mcp-list.json",
+                                     root / "maintenance", 64, 4)
+            self.assertFalse((root / "maintenance").exists())
+        self.assertEqual([(row["name"], row["status"]) for row in rows],
+                         [("rea", "up_to_date"), ("codegraph", "up_to_date")])
+        self.assertEqual({call.args[0] for call in resolve.call_args_list}, {"rea", "codegraph"})
+        dependency.assert_not_called()
+        verify.assert_called_once()
+
+    def test_codegraph_applies_while_rea_release_probe_is_blocked(self):
+        codegraph_applied = threading.Event()
+        entries = {"rea": {}, "codegraph": {}}
+
+        def release(name, *_args, **_kwargs):
+            if name == "rea":
+                self.assertTrue(codegraph_applied.wait(4))
+                raise MaintenanceError("REA release query failed")
+            return Release("2.0.0")
+
+        def apply(name, _entries, plan, *_paths):
+            self.assertEqual(name, "codegraph")
+            plan.rows[name].update(status="up_to_date", applied=True)
+            codegraph_applied.set()
+
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()) as stderr, patch(
+            "maintain_mcp.server_installation", return_value=SimpleNamespace(
+                version="1.0.0", package=Path(temporary),
+            ),
+        ), patch("maintain_mcp.resolve_release", side_effect=release), patch(
+            "maintain_mcp.apply_server", side_effect=apply,
+        ):
+            root = Path(temporary)
+            rows = maintain_software(entries, set(entries), root / ".mcp-list.json", root / "maintenance", 64, 4)
+        self.assertEqual(rows[0]["error_message"], "REA release query failed")
+        self.assertTrue(rows[1]["applied"])
+        results = [event for event in map(json.loads, stderr.getvalue().splitlines())
+                   if event["phase"] == "software_result"]
+        self.assertEqual({row["name"]: row["status"] for row in results},
+                         {"codegraph": "up_to_date", "rea": "error"})
+
+    def test_pending_recovery_blocks_both_installations(self):
+        entries = {"rea": {}, "codegraph": {}}
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()), patch(
+            "maintain_mcp.server_installation", return_value=SimpleNamespace(
+                version="1.0.0", package=Path(temporary),
+            ),
+        ), patch("maintain_mcp.resolve_release", return_value=Release("2.0.0")), patch(
+            "maintain_mcp.apply_server",
+        ) as apply:
+            root = Path(temporary)
+            pending = root / "maintenance" / "needs-recovery"
+            pending.mkdir(parents=True)
+            operation = UpdateRun(pending)
+            operation.state_is("recovery_required")
+            original = operation.journal.read_bytes()
+            rows = maintain_software(entries, set(entries), root / ".mcp-list.json", pending.parent, 64, 4)
+            self.assertEqual(operation.journal.read_bytes(), original)
+        apply.assert_not_called()
+        for row in rows[:2]:
+            self.assertEqual(row["status"], "error")
+            self.assertIn(str(operation.journal), row["error_message"])
+
+    def test_rea_upgrade_checks_installed_node_before_mutation(self):
+        entries = {"rea": {}, "node": {}}
+        row = result("rea", "update_available", "1.0.0", "2.0.0")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            owner = SimpleNamespace(package=root / "rea", version="1.0.0", start=("rea",), clients={})
+            plan = Plan(rows={"rea": row}, releases={"rea": Release("2.0.0", node_engine="^24.0.0")},
+                        servers={"rea": owner})
+            target = root / "state"
+            with patch("maintain_mcp.server_installation", return_value=owner), patch(
+                "maintain_mcp.dependency_installation", return_value=("22.23.5", root / "node.exe"),
+            ) as dependency, patch("maintain_mcp.run") as run:
+                apply_server("rea", entries, plan, target, root)
+            self.assertFalse(target.exists())
+        dependency.assert_called_once_with("node", entries["node"], owner)
+        run.assert_not_called()
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("installed Node is 22.23.5", row["error_message"])
 
     def test_progress_log_is_announced_and_removed_without_touching_journal(self):
         with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()) as events:

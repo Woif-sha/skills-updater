@@ -83,6 +83,9 @@ def maintain(operation):
     active = {lane: "running" for lane in child_commands}
     software = {}
     skill_progress = {}
+    active_skills = {}
+    rea_finished = False
+    published = False
     with ThreadPoolExecutor(max_workers=2) as pool:
         children = {lane: pool.submit(watch_child, lane, command, events)
                     for lane, command in child_commands.items()}
@@ -102,31 +105,43 @@ def maintain(operation):
                 if phase == "lane_result":
                     reports[lane] = event["rows"]
                     active[lane] = "complete"
+                    if lane == "software":
+                        rea_finished = True
                     emit("lane_finished", lane=lane, total=len(event["rows"]),
                          errors=sum(row["status"] in {"error", "blocked"} for row in event["rows"]))
                 elif lane == "skills":
-                    if phase == "skill_retry":
+                    if name and phase != "skill_result":
+                        active_skills[name] = phase
+                    if phase == "skill_result":
+                        active_skills.pop(name, None)
+                    skill_progress.update({key: event[key] for key in ("completed", "total") if key in event})
+                    if phase in {"skill_retry", "skill_result"}:
                         emit(phase, lane=lane, **{key: value for key, value in event.items() if key != "phase"})
-                    else:
-                        skill_progress.update({key: event[key] for key in ("completed", "total") if key in event})
                 elif name:
-                    status = software.setdefault(name, {})
-                    status.update({key: event[key] for key in (
+                    software[name] = {key: event[key] for key in (
                         "phase", "bytes_total", "bytes_downloaded", "bytes_per_second", "connections",
-                        "attempt", "error_message",
-                    ) if key in event})
-                    if phase in {"download_failed", "package_failed", "download_verified", "verified"}:
+                        "attempt", "error_message", "status", "version", "local_version", "remote_version",
+                        "elapsed_seconds", "retry_in_seconds", "log_path", "journal_path", "path", "reason",
+                    ) if key in event}
+                    if name == "rea" and phase == "software_result":
+                        rea_finished = True
+                    if phase in {"checking", "checking_release", "release_retry", "waiting_for_install_lock", "installing",
+                                 "verifying_mcp", "software_result", "download_failed", "package_failed",
+                                 "download_verified", "verified", "cleanup_pending"}:
                         emit(phase, lane=lane, **{key: value for key, value in event.items() if key != "phase"})
+            if not published and rea_finished and "skills" in reports:
+                # Only the REA-owned Skill needs the end of its software task.
+                if any(not row.get("name", "").startswith("__") and row.get("entry_type") != "recovery"
+                       for row in reports["skills"]):
+                    publish_results(reports["skills"])
+                published = True
             if time.monotonic() >= deadline and len(reports) < len(children):
-                emit("maintenance_progress", lanes=active, skills=skill_progress, software=software)
+                emit("maintenance_progress", lanes=active, skills={**skill_progress, "active": active_skills},
+                     software=software)
                 deadline = time.monotonic() + STATUS_INTERVAL
         for child in children.values():
             child.result()
 
-    # The shared REA Skill is visible before publishing the final Skill inventory.
-    if any(not row.get("name", "").startswith("__") and row.get("entry_type") != "recovery"
-           for row in reports["skills"]):
-        publish_results(reports["skills"])
     return {lane: reports[lane] for lane in children}
 
 

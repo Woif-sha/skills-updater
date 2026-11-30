@@ -92,6 +92,7 @@ def resolve_release(
     rea_root: Path | None = None,
     ghidra_release: Release | None = None,
     ghidra_root: Path | None = None,
+    on_retry=None,
 ) -> Release:
     """Resolve one configured release from its declared source."""
     try:
@@ -110,7 +111,7 @@ def resolve_release(
         if (source["type"], entry["versionPolicy"]["mode"]) != expected:
             raise SourceError(f"Unsupported source or version policy for {name}")
         if name in {"rea", "codegraph"}:
-            return _npm_release(source)
+            return _npm_release(source, on_retry)
         if name == "node":
             return _node_release(entry, installed_version, rea_root)
         if name == "ghidra":
@@ -175,7 +176,7 @@ def _metadata_delay(error: Exception, url: str, attempt: int) -> float | None:
     return None
 
 
-def _read_text(url: str) -> str:
+def _read_text(url: str, *, on_retry=None) -> str:
     request = Request(_https(url), headers={"User-Agent": "skills-updater", "Accept": "*/*"})
     waited = 0
     for attempt in range(1, _METADATA_ATTEMPTS + 1):
@@ -196,6 +197,8 @@ def _read_text(url: str) -> str:
                     f"Metadata request stopped after {attempt} attempt(s): "
                     f"server cooldown is {math.ceil(delay)} seconds, above the remaining retry budget. {error}"
                 ) from error
+            if on_retry is not None:
+                on_retry(attempt=attempt + 1, retry_in_seconds=delay, error_message=str(error))
             time.sleep(delay)
             waited += delay
             continue
@@ -204,8 +207,8 @@ def _read_text(url: str) -> str:
         return data.decode("utf-8")
 
 
-def _read_json(url: str):
-    return json.loads(_read_text(url))
+def _read_json(url: str, **options):
+    return json.loads(_read_text(url, **options))
 
 
 def _installed_file(root: Path | None, relative: str) -> Path:
@@ -257,12 +260,12 @@ def _npm_repository(value: str) -> str:
     return _github_repository(url.path.strip("/").removesuffix(".git")).lower()
 
 
-def _npm_release(source: dict) -> Release:
+def _npm_release(source: dict, on_retry=None) -> Release:
     package = source["package"]
     if not re.fullmatch(r"(?:@[\w.-]+/)?[\w.-]+", package, flags=re.ASCII):
         raise SourceError(f"Invalid npm package name: {package!r}")
     url = f"{NPM_REGISTRY}/{quote(package, safe='@')}/latest"
-    data = _read_json(url)
+    data = _read_json(url, on_retry=on_retry)
     repository = data["repository"]
     repository = repository["url"] if isinstance(repository, dict) else repository
     if data["name"] != package or _npm_repository(repository) != _npm_repository(source["repository"]):

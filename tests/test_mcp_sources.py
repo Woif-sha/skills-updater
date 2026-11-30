@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 from scripts import mcp_sources as sources
 
@@ -25,13 +25,15 @@ class McpSourcesTests(unittest.TestCase):
         response.geturl.return_value = url
         response.read.return_value = b"{}"
         response.__enter__.return_value = response
+        report = Mock()
         with patch.object(sources, "urlopen", side_effect=[denied, response]) as requests, patch.object(
             sources.time, "time", return_value=1000,
         ), patch.object(sources.time, "sleep") as pause:
-            self.assertEqual(sources._read_text(url), "{}")
+            self.assertEqual(sources._read_text(url, on_retry=report), "{}")
         self.assertEqual(requests.call_count, 2)
         self.assertIs(requests.call_args_list[0].args[0], requests.call_args_list[1].args[0])
         pause.assert_called_once_with(21)
+        report.assert_called_once_with(attempt=2, retry_in_seconds=21, error_message=str(denied))
 
     def test_github_secondary_limit_uses_retry_after_and_stops_after_four_attempts(self):
         url = "https://api.github.com/repos/example/pkg/releases/latest"
@@ -77,7 +79,7 @@ class McpSourcesTests(unittest.TestCase):
         with patch("scripts.mcp_sources._read_json", return_value=metadata) as lookup:
             release = resolve_release("rea", entries, "6.0.0")
             self.assertEqual(release.node_engine, "^22.23.4")
-            lookup.assert_called_once_with("https://registry.npmjs.org/rea-agents/latest")
+            lookup.assert_called_once_with("https://registry.npmjs.org/rea-agents/latest", on_retry=None)
         metadata["repository"]["url"] = "git+https://github.com/example/rea.git"
         with patch("scripts.mcp_sources._read_json", return_value=metadata), self.assertRaisesRegex(
             SourceError, "npm release identity",

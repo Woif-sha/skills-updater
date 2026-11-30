@@ -17,6 +17,18 @@ from mcp_local import MaintenanceError, client_config_edits, is_link, locate, pr
 from mcp_transfer import extract_zip
 
 
+_stderr_lock = threading.Lock()
+
+
+def emit_event(phase, **fields):
+    _write_event(json.dumps({"phase": phase, **fields}, ensure_ascii=False, default=str))
+
+
+def _write_event(line):
+    with _stderr_lock:
+        print(line, file=sys.stderr, flush=True)
+
+
 def write_atomic(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
         temporary = Path(stream.name)
@@ -51,7 +63,7 @@ class UpdateRun:
             with self.log.open("a", encoding="utf-8") as stream:
                 stream.write(line + "\n")
             if phase != "download_progress" or os.environ.get("SKILLS_UPDATER_COORDINATED") == "1":
-                print(line, file=sys.stderr, flush=True)
+                _write_event(line)
 
     def state_is(self, state):
         self.state["state"] = state

@@ -35,6 +35,21 @@ class FullMaintenanceTests(unittest.TestCase):
         self.assertIn('"bytes_downloaded": 2', stderr.getvalue())
         publish.assert_called_once_with(result["skills"])
 
+    def test_skill_registry_publishes_after_rea_while_codegraph_is_running(self):
+        published = threading.Event()
+
+        def child(lane, _command, events):
+            if lane == "software":
+                events.put((lane, {"phase": "software_result", "name": "rea", "status": "up_to_date"}))
+                self.assertTrue(published.wait(4))
+            events.put((lane, {"phase": "lane_result", "rows": [{"name": lane, "status": "up_to_date"}]}))
+
+        with patch.object(maintain_all, "watch_child", side_effect=child), patch.object(
+            maintain_all, "publish_results", side_effect=lambda _rows: published.set(),
+        ) as publish, redirect_stderr(io.StringIO()):
+            result = maintain_all.maintain("update")
+        publish.assert_called_once_with(result["skills"])
+
     def test_inconclusive_source_releases_slot_and_shares_success(self):
         bad = "https://github.com/example/bad"
         good = "https://github.com/example/good"
@@ -83,6 +98,35 @@ class FullMaintenanceTests(unittest.TestCase):
                 result = skill_batch.batch_items(items, read)
         self.assertEqual(result, {"first": "first", "second": "second"})
         fetch.assert_called_once()
+
+    def test_same_source_skills_share_the_request_without_serializing_the_updates(self):
+        repo = "https://github.com/example/skills"
+        other = "https://github.com/example/other"
+        commit = "c" * 40
+        healthy_reached = threading.Event()
+        second_applied = threading.Event()
+
+        def fetch(url):
+            if url == repo:
+                self.assertTrue(healthy_reached.wait(4))
+            return commit
+
+        def process(name, entry):
+            if name == "other":
+                healthy_reached.set()
+            revision = skill.fetch_remote_commit_sha(entry["repoUrl"])
+            if name == "first":
+                self.assertTrue(second_applied.wait(4))
+            elif name == "second":
+                second_applied.set()
+            return revision
+
+        items = [(name, {"repoUrl": url, "updateMode": "snapshot"})
+                 for name, url in (("first", repo), ("second", repo), ("other", other))]
+        with patch.object(skill, "_fetch_remote_commit_sha", side_effect=fetch) as requests:
+            results = skill_batch.batch_items(items, process, workers=2)
+        self.assertEqual(results, {name: commit for name, _ in items})
+        self.assertCountEqual([call.args[0] for call in requests.call_args_list], [repo, other])
 
     def test_timeout_has_bounded_git_attempt_and_remains_retryable(self):
         with patch.object(skill.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 30)) as git:
