@@ -55,7 +55,7 @@ This example selects an existing npm-global CodeGraph registration. Replace the 
 }
 ```
 
-All-entry Skill checks and updates call the same software CLI. Checks inspect installed versions and release metadata. Updates download in parallel, verify the assets and apply changes in dependency order. Phase messages go to standard error. The final JSON reports verification, the progress log and cleanup.
+All-entry Skill checks and updates call the same software CLI. Checks inspect installed versions and release metadata. Updates download in parallel, verify the assets and apply changes in dependency order. Standard error announces the temporary progress log and phase changes. The updater removes the progress log when the operation exits. The final JSON reports verification, the transaction journal and cleanup.
 
 Cleanup uses recorded ownership, exact paths and replacement verification. The latest rollback group is retained. If an old path is occupied or recycling is restricted, the next update checks it again. See the [software maintenance workflow](workflows/maintain-mcp.md).
 

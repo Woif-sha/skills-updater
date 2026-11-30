@@ -10,6 +10,7 @@ import re
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -180,15 +181,29 @@ def build_plan(entries, scope, local_only):
     return plan
 
 
-def mark_applied(row, installed, operation, *, restart):
+def mark_applied(row, installed, *, restart):
     row.update(status="up_to_date", local_version=installed, action="updated", applied=True,
-               restart_required=restart, log_path=str(operation.log))
+               restart_required=restart)
 
 
-def new_run(root):
+@contextmanager
+def new_run(root, rows):
     path = root / f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
     path.mkdir(parents=True)
-    return UpdateRun(path)
+    operation = UpdateRun(path)
+    for row in rows:
+        row["journal_path"] = str(operation.journal)
+    try:
+        operation.event("progress_log_opened", log_path=str(operation.log))
+        yield operation
+    finally:
+        try:
+            operation.log.unlink(missing_ok=True)
+        except OSError as exc:
+            pending = {"path": str(operation.log), "reason": str(exc)}
+            for row in rows:
+                row.setdefault("cleanup_pending", []).append(pending)
+            print(json.dumps({"phase": "progress_cleanup_failed", **pending}), file=sys.stderr, flush=True)
 
 
 def check_active_journal(root):
@@ -292,43 +307,42 @@ def apply_server(name, entries, plan, root):
             raise MaintenanceError(f"REA {expected} requires Node {release.node_engine}")
     if name == "codegraph":
         verify_codegraph_prefix(before)
-    operation = new_run(root)
-    row["log_path"] = str(operation.log)
-    cache = os.environ.get("LOCALAPPDATA")
-    npm_logs = set((Path(cache) / "npm-cache/_logs").glob("*-debug-0.log")) if cache else set()
-    snapshots = codegraph_snapshots(before, operation) if name == "codegraph" else ()
-    operation.event("installing", name=name, version=expected)
-    operation.state_is("applying")
-    env = before.environment({"npm_config_registry": NPM_REGISTRY})
-    if name == "rea":
-        output = run(before.command("update", "--json"), env=env, timeout=1800)
-        payload = json.loads(output)
-        if payload.get("status") != "updated":
-            raise MaintenanceError(f"Unexpected REA update result: {payload.get('status')}")
-    else:
-        output = run(before.command("upgrade", expected), env=env, timeout=1800)
-        verify_codegraph_refresh(snapshots)
-    current = server_installation(name, entries[name])
-    if current.version != expected:
-        raise MaintenanceError(f"{name} installed {current.version}, planned {expected}")
-    mark_applied(row, current.version, operation, restart=True)
-    if name == "rea":
-        args = ["setup", "--skill-client", "shared"]
-        if "workbuddy" in current.clients:
-            args += ["--skill-client", "workbuddy"]
-        preview = json.loads(run(current.command(*args, "--dry-run", "--json"),
-                                 env=current.environment(), timeout=90))
-        if preview.get("status") not in {"planned", "ready"}:
-            raise MaintenanceError(f"REA Skill setup preview returned {preview.get('status')}")
-        applied = json.loads(run(current.command(*args, "--yes", "--json"),
-                                 env=current.environment(), timeout=90))
-        if applied.get("status") != "ready":
-            raise MaintenanceError(f"REA Skill setup returned {applied.get('status')}")
-    verify_mcp(current, current.version)
-    record_displacements(name, before.package, output + "\n" + read_npm_log_update(npm_logs, before.package), operation)
-    operation.state_is("committed")
-    operation.event("verified", name=name, version=current.version)
-    return current
+    with new_run(root, (row,)) as operation:
+        cache = os.environ.get("LOCALAPPDATA")
+        npm_logs = set((Path(cache) / "npm-cache/_logs").glob("*-debug-0.log")) if cache else set()
+        snapshots = codegraph_snapshots(before, operation) if name == "codegraph" else ()
+        operation.event("installing", name=name, version=expected)
+        operation.state_is("applying")
+        env = before.environment({"npm_config_registry": NPM_REGISTRY})
+        if name == "rea":
+            output = run(before.command("update", "--json"), env=env, timeout=1800)
+            payload = json.loads(output)
+            if payload.get("status") != "updated":
+                raise MaintenanceError(f"Unexpected REA update result: {payload.get('status')}")
+        else:
+            output = run(before.command("upgrade", expected), env=env, timeout=1800)
+            verify_codegraph_refresh(snapshots)
+        current = server_installation(name, entries[name])
+        if current.version != expected:
+            raise MaintenanceError(f"{name} installed {current.version}, planned {expected}")
+        mark_applied(row, current.version, restart=True)
+        if name == "rea":
+            args = ["setup", "--skill-client", "shared"]
+            if "workbuddy" in current.clients:
+                args += ["--skill-client", "workbuddy"]
+            preview = json.loads(run(current.command(*args, "--dry-run", "--json"),
+                                     env=current.environment(), timeout=90))
+            if preview.get("status") not in {"planned", "ready"}:
+                raise MaintenanceError(f"REA Skill setup preview returned {preview.get('status')}")
+            applied = json.loads(run(current.command(*args, "--yes", "--json"),
+                                     env=current.environment(), timeout=90))
+            if applied.get("status") != "ready":
+                raise MaintenanceError(f"REA Skill setup returned {applied.get('status')}")
+        verify_mcp(current, current.version)
+        record_displacements(name, before.package, output + "\n" + read_npm_log_update(npm_logs, before.package), operation)
+        operation.state_is("committed")
+        operation.event("verified", name=name, version=current.version)
+        return current
 
 
 def prepare_assets(updates):
@@ -348,40 +362,38 @@ def apply_dependencies(entries, plan, root, concurrency):
     }
     if not updates:
         return
-    operation = new_run(root)
-    for name in updates:
-        plan.rows[name]["log_path"] = str(operation.log)
-    directory = operation.path / "downloads"
-    directory.mkdir()
-    assets = prepare_assets(updates)
-    files = download_assets(assets, directory, concurrency, operation.event)
-    paths = dict(plan.paths)
-    rea = plan.servers["rea"]
-    if "jdk" not in paths and set(updates) & {"ghidra", "jadx", "apktool"}:
-        _, paths["jdk"] = dependency_installation("jdk", entries["jdk"], rea)
+    with new_run(root, tuple(plan.rows[name] for name in updates)) as operation:
+        directory = operation.path / "downloads"
+        directory.mkdir()
+        assets = prepare_assets(updates)
+        files = download_assets(assets, directory, concurrency, operation.event)
+        paths = dict(plan.paths)
+        rea = plan.servers["rea"]
+        if "jdk" not in paths and set(updates) & {"ghidra", "jadx", "apktool"}:
+            _, paths["jdk"] = dependency_installation("jdk", entries["jdk"], rea)
 
-    def verify():
-        current = server_installation("rea", entries["rea"])
-        verify_mcp(current, rea.version)
+        def verify():
+            current = server_installation("rea", entries["rea"])
+            verify_mcp(current, rea.version)
+            for name, release in updates.items():
+                actual, location = dependency_installation(name, entries[name], current)
+                if version_key(actual) != version_key(release.version):
+                    raise MaintenanceError(f"{name} reports {actual} after installing {release.version}")
+                plan.rows[name]["install_path"] = str(location)
+
+        payloads = install_dependencies(entries, updates, paths, files, rea, operation, verify)
         for name, release in updates.items():
-            actual, location = dependency_installation(name, entries[name], current)
-            if version_key(actual) != version_key(release.version):
-                raise MaintenanceError(f"{name} reports {actual} after installing {release.version}")
-            plan.rows[name]["install_path"] = str(location)
-
-    payloads = install_dependencies(entries, updates, paths, files, rea, operation, verify)
-    for name, release in updates.items():
-        mark_applied(plan.rows[name], release.version, operation, restart=name != "adb")
-        operation.event("verified", name=name, version=release.version)
-    try:
-        clear_staging(payloads)
-        for path in files.values():
-            path.unlink()
-        directory.rmdir()
-    except OSError as exc:
-        for row in (plan.rows[name] for name in updates):
-            row["cleanup_pending"] = [{"path": str(operation.path), "reason": str(exc)}]
-        operation.event("cleanup_pending", path=str(operation.path))
+            mark_applied(plan.rows[name], release.version, restart=name != "adb")
+            operation.event("verified", name=name, version=release.version)
+        try:
+            clear_staging(payloads)
+            for path in files.values():
+                path.unlink()
+            directory.rmdir()
+        except OSError as exc:
+            for row in (plan.rows[name] for name in updates):
+                row["cleanup_pending"] = [{"path": str(operation.path), "reason": str(exc)}]
+            operation.event("cleanup_pending", path=str(operation.path))
 
 
 def registration_paths(entries):

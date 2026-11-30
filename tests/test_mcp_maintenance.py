@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+from contextlib import ExitStack, redirect_stderr
 import subprocess
 import sys
 import tempfile
@@ -14,7 +16,7 @@ from zipfile import ZipFile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from maintain_mcp import compare, dependency_scope, MaintenanceError
+from maintain_mcp import compare, dependency_scope, MaintenanceError, new_run
 from mcp_install import UpdateRun, cleanup, install_dependencies
 from mcp_local import Client
 from mcp_sources import Release
@@ -52,6 +54,44 @@ class McpMaintenanceTests(unittest.TestCase):
         entries = {"rea": {"dependencies": ["jdk"]}, "jdk": {"dependencies": ["rea"]}}
         with self.assertRaisesRegex(MaintenanceError, "Dependency cycle"):
             dependency_scope(entries, None)
+
+    def test_progress_log_is_announced_and_removed_without_touching_journal(self):
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()) as events:
+            row = {}
+            with new_run(Path(temporary), (row,)) as operation:
+                operation.event("download_progress", bytes_downloaded=100)
+                operation.state_is("committed")
+                self.assertTrue(operation.log.is_file())
+                self.assertIn('"bytes_downloaded": 100', operation.log.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(events.getvalue().splitlines()[0]), {
+                "phase": "progress_log_opened", "log_path": str(operation.log),
+            })
+            self.assertFalse(operation.log.exists())
+            self.assertEqual(row, {"journal_path": str(operation.journal)})
+            state = json.loads(operation.journal.read_text(encoding="utf-8"))
+            self.assertEqual(state["state"], "committed")
+
+    def test_failed_update_removes_temp_log_and_keeps_recovery_journal(self):
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            row = {}
+            with self.assertRaisesRegex(MaintenanceError, "failed verification"):
+                with new_run(Path(temporary), (row,)) as operation:
+                    operation.state_is("recovery_required")
+                    raise MaintenanceError("failed verification")
+            self.assertFalse(operation.log.exists())
+            state = json.loads(Path(row["journal_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(state["state"], "recovery_required")
+
+    def test_locked_progress_log_is_reported_without_undoing_the_applied_state(self):
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()) as events:
+            row = {"applied": True}
+            with ExitStack() as patches:
+                with new_run(Path(temporary), (row,)) as operation:
+                    patches.enter_context(patch.object(Path, "unlink", side_effect=PermissionError("locked")))
+            self.assertTrue(operation.log.is_file())
+            self.assertTrue(row["applied"])
+            self.assertEqual(row["cleanup_pending"], [{"path": str(operation.log), "reason": "locked"}])
+            self.assertIn("progress_cleanup_failed", events.getvalue())
 
     def test_matching_software_version_is_skipped(self):
         row = compare("adb", "37.0.3", Path("ADB"), Release("37.0.3"))
