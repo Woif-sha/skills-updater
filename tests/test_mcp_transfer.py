@@ -2,6 +2,7 @@ import hashlib
 from dataclasses import replace
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -157,6 +158,32 @@ class TransferTests(unittest.TestCase):
             with self.assertRaisesRegex(transfer.TransferError, "HTTP 403"):
                 self.download_one_at_a_time([asset], self.root, 1)
         attempt.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "win32", "IDM is a Windows downloader")
+    def test_idm_cache_accepts_short_paths_and_rejects_junctions(self):
+        import ctypes
+        from ctypes import wintypes
+
+        cache = self.root / "IDM cache with a long name"
+        (cache / "nested").mkdir(parents=True)
+        link = self.root / "linked-cache"
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(cache)],
+                       check=True, capture_output=True, timeout=10)
+        executable = self.root / "IDMan.exe"
+        for path in (link, link / "nested"):
+            with self.subTest(cache=path), self.assertRaisesRegex(transfer.TransferError, "without links"):
+                transfer.IdmDownload(executable, path).new_directory()
+
+        with self.subTest(cache="short path"):
+            short_name = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+            short_name.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+            short_name.restype = wintypes.DWORD
+            buffer = ctypes.create_unicode_buffer(2048)
+            length = short_name(str(cache), buffer, len(buffer))
+            if not 0 < length < len(buffer) or Path(buffer.value) == cache:
+                self.skipTest("Windows did not generate an 8.3 alias for the test cache")
+            directory = transfer.IdmDownload(executable, Path(buffer.value)).new_directory()
+            self.assertTrue(directory.parent.samefile(cache))
 
     @unittest.skipUnless(sys.platform == "win32", "IDM is a Windows downloader")
     def test_idm_waits_for_writer_and_checks_the_closed_archive(self):

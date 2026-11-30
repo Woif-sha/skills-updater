@@ -50,7 +50,9 @@ class IdmDownload:
     cache: Path
 
     def new_directory(self) -> Path:
-        if not self.cache.is_dir() or _is_link(self.cache) or self.cache.resolve() != self.cache:
+        # Windows short names can differ from their resolved spelling without any reparse point.
+        if (not self.cache.is_dir() or ".." in self.cache.parts
+                or any(_is_link(path) for path in (self.cache, *self.cache.parents))):
             raise TransferError(f"IDM cache must be an existing directory without links: {self.cache}")
         return Path(tempfile.mkdtemp(prefix="skills-updater-idm-", dir=self.cache))
 

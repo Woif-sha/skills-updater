@@ -312,7 +312,7 @@ class InterventionTests(unittest.TestCase):
         from scripts.interventions import InterventionError, publish_recovery_required
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
+            root = Path(temp_dir).resolve()
             journal = root / "skills" / ".demo.transaction-links"
             external = root / "external"
             journal.mkdir(parents=True)

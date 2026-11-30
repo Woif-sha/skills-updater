@@ -388,7 +388,7 @@ class PayloadIntegrityTests(unittest.TestCase):
         import scripts.agent_skill_updater as updater
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir) / "skills"
+            root = Path(temp_dir).resolve() / "skills"
             local = root / "demo"
             transaction = root / ".demo.update-rolled-back"
             recovery_root = root / ".recovery-demo.update-rolled-back"
@@ -554,7 +554,7 @@ class PayloadIntegrityTests(unittest.TestCase):
         import scripts.agent_skill_updater as updater
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir) / "skills"
+            root = Path(temp_dir).resolve() / "skills"
             local = root / "demo"
             transaction = root / ".demo.update-nested-recovery-link"
             original = transaction / "original"
