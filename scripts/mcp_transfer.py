@@ -41,19 +41,35 @@ _PROGRESS_INTERVAL = 15
 _MIN_RANGE_SIZE = 1024 * 1024
 _MIN_PARALLEL_SIZE = 8 * _MIN_RANGE_SIZE
 _MAX_DOWNLOAD_CONNECTIONS = 64
+_IDM_DOWNLOAD_TIMEOUT = 3600
+
+
+@dataclass(frozen=True)
+class IdmDownload:
+    executable: Path
+    cache: Path
+
+    def new_directory(self) -> Path:
+        if not self.cache.is_dir() or _is_link(self.cache) or self.cache.resolve() != self.cache:
+            raise TransferError(f"IDM cache must be an existing directory without links: {self.cache}")
+        return Path(tempfile.mkdtemp(prefix="skills-updater-idm-", dir=self.cache))
 
 
 @contextmanager
-def stream_assets(assets, directory, concurrency, concurrent_assets, event):
+def stream_assets(assets, directory, concurrency, concurrent_assets, event, *, idm=None):
     """Start rolling downloads and expose each future with its asset name."""
     if type(concurrency) is not int or not 1 <= concurrency <= _MAX_DOWNLOAD_CONNECTIONS:
         raise TransferError(f"Download concurrency must be between 1 and {_MAX_DOWNLOAD_CONNECTIONS}.")
     if type(concurrent_assets) is not int or not 1 <= concurrent_assets <= 4:
         raise TransferError("Concurrent downloads must be between 1 and 4.")
     _validate_assets(assets)
-    curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
-    if not curl:
-        raise TransferError("curl is required to download software assets.")
+    curl = None
+    if idm is None:
+        curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
+        if not curl:
+            raise TransferError("curl is required to download software assets.")
+    elif not idm.executable.is_file():
+        raise TransferError(f"IDM executable is missing: {idm.executable}")
     directory.mkdir(parents=True, exist_ok=True)
     if _is_link(directory):
         raise TransferError(f"Download directory is a link: {directory}")
@@ -67,6 +83,8 @@ def stream_assets(assets, directory, concurrency, concurrent_assets, event):
 
     def download(asset):
         try:
+            if idm is not None:
+                return _download_with_idm(idm.executable, asset, directory, publish, stops[asset.name])
             path = _download(curl, asset, directory, concurrency, publish, stops[asset.name])
         except (OSError, TransferError) as exc:
             publish("download_failed", name=asset.name, error_message=str(exc))
@@ -82,6 +100,64 @@ def stream_assets(assets, directory, concurrency, concurrent_assets, event):
                 stop.set()
             for task in jobs:
                 task.cancel()
+
+
+def _download_with_idm(executable, asset, directory, event, stop):
+    archive = directory / asset.filename
+    if os.path.lexists(archive):
+        raise TransferError(f"IDM output already exists: {archive}")
+    if stop.is_set():
+        raise TransferError("Download cancelled.")
+    process = subprocess.Popen(
+        [str(executable), "/n", "/d", asset.url, "/p", str(directory), "/f", asset.filename],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    fields = {"name": asset.name, "path": str(archive)}
+    event("download_started", **fields, bytes_total=asset.size, backend="idm")
+    deadline = time.monotonic() + _IDM_DOWNLOAD_TIMEOUT
+    while not stop.is_set():
+        code = process.poll()
+        if code not in (None, 0):
+            raise TransferError(f"IDM rejected the download with exit code {code}: {archive}")
+        if _idm_output_ready(asset, archive):
+            event("download_verified", **fields, reused=False)
+            return archive
+        if time.monotonic() >= deadline:
+            break
+        stop.wait(1)
+    if stop.is_set():
+        raise TransferError(f"Stopped waiting for IDM: {archive}")
+    raise TransferError(f"IDM did not publish the download in {_IDM_DOWNLOAD_TIMEOUT} seconds: {archive}")
+
+
+def _idm_output_ready(asset, archive):
+    """Verify the output only after IDM closes its write handle."""
+    if not os.path.lexists(archive):
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    if _is_link(archive):
+        raise TransferError(f"IDM output is a link: {archive}")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    open_file.restype = wintypes.HANDLE
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    handle = open_file(str(archive), 0x80000000, 1, None, 3, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        error = ctypes.get_last_error()
+        if error in (2, 32, 33):  # file not found or still in use by the writer
+            return False
+        raise ctypes.WinError(error)
+    try:
+        _verify_asset(asset, archive)
+    finally:
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle(handle)
+    return True
 
 
 def _validate_assets(assets: Sequence[Asset]) -> None:

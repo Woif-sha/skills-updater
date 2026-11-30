@@ -2,6 +2,7 @@ import hashlib
 from dataclasses import replace
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -156,6 +157,29 @@ class TransferTests(unittest.TestCase):
             with self.assertRaisesRegex(transfer.TransferError, "HTTP 403"):
                 self.download_one_at_a_time([asset], self.root, 1)
         attempt.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "win32", "IDM is a Windows downloader")
+    def test_idm_waits_for_writer_and_checks_the_closed_archive(self):
+        asset = self.asset("jdk", b"trusted")
+        archive = self.root / asset.filename
+        self.assertFalse(transfer._idm_output_ready(asset, archive))
+        with archive.open("wb") as output:
+            output.write(b"corrupt")
+            output.flush()
+            self.assertFalse(transfer._idm_output_ready(asset, archive))
+        with self.assertRaisesRegex(transfer.TransferError, "SHA256 mismatch"):
+            transfer._idm_output_ready(asset, archive)
+
+    @unittest.skipUnless(sys.platform == "win32", "IDM is a Windows downloader")
+    def test_idm_submission_is_not_reported_as_completed_download(self):
+        process = mock.Mock()
+        process.poll.return_value = 0
+        asset = self.asset("jdk", b"trusted")
+        with mock.patch.object(transfer.subprocess, "Popen", return_value=process), mock.patch.object(
+            transfer, "_IDM_DOWNLOAD_TIMEOUT", 0,
+        ), self.assertRaisesRegex(transfer.TransferError, "IDM did not publish"):
+            transfer._download_with_idm("IDMan.exe", asset, self.root, self.event, threading.Event())
+        self.assertEqual([phase for phase, _ in self.events], ["download_started"])
 
     def test_zip_rejects_unsafe_members_before_creating_destination(self):
         symlink = zipfile.ZipInfo("jdk/bin/java.exe")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 from contextlib import ExitStack, redirect_stderr
@@ -21,6 +22,7 @@ from maintain_mcp import Plan, apply_dependencies, compare, dependency_scope, Ma
 from mcp_install import UpdateRun, cleanup, install_dependencies
 from mcp_local import Client
 from mcp_sources import Release
+from mcp_transfer import IdmDownload
 
 
 class McpMaintenanceTests(unittest.TestCase):
@@ -50,6 +52,23 @@ class McpMaintenanceTests(unittest.TestCase):
             self.assertEqual(rows[0]["status"], "error")
             self.assertIn("Duplicate JSON key", rows[0]["error_message"])
             self.assertEqual(path.read_text(encoding="utf-8"), raw)
+
+    def test_idm_registry_requires_absolute_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / ".mcp-list.json"
+            config = {"version": 1, "entries": {}, "download": {
+                "idm": {"executable": "IDMan.exe", "cache": str(root)},
+            }}
+            path.write_text(json.dumps(config), encoding="utf-8")
+            code, rows = self.run_cli(path, "check")
+            self.assertEqual(code, 1)
+            self.assertIn("download.idm requires absolute", rows[0]["error_message"])
+
+            config["download"]["idm"]["executable"] = str(root / "IDMan.exe")
+            path.write_text(json.dumps(config), encoding="utf-8")
+            self.assertEqual(self.run_cli(path, "check"), (0, []))
+            self.assertEqual(list(root.iterdir()), [path])
 
     def test_full_scope_rejects_dependency_cycle(self):
         entries = {"rea": {"dependencies": ["jdk"]}, "jdk": {"dependencies": ["rea"]}}
@@ -145,6 +164,50 @@ class McpMaintenanceTests(unittest.TestCase):
     def test_matching_software_version_is_skipped(self):
         row = compare("adb", "37.0.3", Path("ADB"), Release("37.0.3"))
         self.assertEqual(row["status"], "up_to_date")
+
+    @unittest.skipUnless(sys.platform == "win32", "IDM is a Windows downloader")
+    def test_idm_archive_uses_configured_cache_and_is_removed_after_staging(self):
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            root = Path(temporary)
+            cache = root / "cache"
+            cache.mkdir()
+            unrelated = cache / "other-download.zip"
+            unrelated.write_bytes(b"keep")
+            executable = root / "IDMan.exe"
+            executable.touch()
+            data = b"verified package"
+            release = Release("1.2", "https://example.test/adb.zip", "adb.zip", "sha256",
+                              hashlib.sha256(data).hexdigest(), len(data))
+            row = {"status": "update_available"}
+            plan = Plan(rows={"adb": row}, releases={"adb": release}, paths={"adb": root / "adb"})
+
+            def submit(command, **_options):
+                self.assertEqual(command[:5], [str(executable), "/n", "/d", release.url, "/p"])
+                self.assertEqual(command[6:], ["/f", release.filename])
+                task_dir = Path(command[5])
+                self.assertEqual(task_dir.parent, cache)
+                (task_dir / release.filename).write_bytes(data)
+                return type("Submitted", (), {"poll": lambda self: 0})()
+
+            def stage(name, _entry, _release, current, archive):
+                self.assertEqual(archive.read_bytes(), data)
+                return current, root / f"staged-{name}"
+
+            def publish(*_args):
+                row.update(status="up_to_date", applied=True)
+                return ()
+
+            with patch("mcp_transfer.subprocess.Popen", side_effect=submit), patch(
+                "mcp_transfer.shutil.which", side_effect=AssertionError("unexpected curl lookup"),
+            ), patch("maintain_mcp.stage_dependency", side_effect=stage), patch(
+                "maintain_mcp.apply_dependency_group", side_effect=publish,
+            ):
+                apply_dependencies({"adb": {}}, plan, root / "runs", 64, 4,
+                                   idm=IdmDownload(executable, cache))
+
+            self.assertTrue(row["applied"])
+            self.assertEqual(list(cache.iterdir()), [unrelated])
+            self.assertEqual(unrelated.read_bytes(), b"keep")
 
     def test_same_jadx_filename_with_wrong_digest_needs_replacement(self):
         with tempfile.TemporaryDirectory() as temporary:

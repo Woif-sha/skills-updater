@@ -19,13 +19,15 @@
 - Git。
 - 能访问待安装或更新的 GitHub 仓库。
 - 安装或更新 OpenSpec 生成型 Skill，以及维护 npm 软件时需要 Node.js 和 npm。
-- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包下载需要 `curl` 7.84 或更新版本。安装包使用最多 4 个滚动下载槽，支持 HTTP Range 的大包最多 64 路分段。
+- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包默认通过 `curl` 7.84 或更新版本下载。安装包使用最多 4 个滚动下载槽，curl 模式下支持 HTTP Range 的大包最多 64 路分段。
 
 运行时代码只使用 Python 标准库，不需要执行 `pip install`。
 
 ## 配置 MCP 软件
 
 把 `.mcp-list.json` 放在 `~/.agents/skills/`，作为与 `.skills-list.json` 并列的本地配置。填写现有客户端注册路径、软件发布来源、安装位置和版本策略。脚本从实际安装读取当前版本。可参考 [CodeGraph 配置示例](README.en.md#configure-mcp-software)。
+
+Windows 可以配置 `download.idm`，通过本机 IDM 下载安装包。在 `download` 中加入 `"idm": {"executable": "D:/Internet Download Manager/IDMan.exe", "cache": "E:/Cache"}`，路径均为绝对路径，且缓存目录须已存在。更新器每次使用独立子目录，安装包校验并完成暂存后删除。IDM 按自身设置管理连接数和内部临时分段。
 
 全量检查与更新使用 `maintain_all.py check|update --json`，同时运行 Git Skill 与 MCP 软件维护，每 15 秒汇总进度。软件检查只读取版本和发布元数据。软件更新并发下载，校验后再应用并验证。软件单独运行时，标准错误会报告临时进度日志路径。更新结束时清理进度日志，最终 JSON 附带事务记录和回收结果。
 

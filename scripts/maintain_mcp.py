@@ -26,7 +26,7 @@ from mcp_local import (
     read_json, run, server_installation,
 )
 from mcp_sources import Release, node_engine_accepts, resolve_release, version_key
-from mcp_transfer import Asset, stream_assets
+from mcp_transfer import Asset, IdmDownload, stream_assets
 from skills_registry import registry_update_lock
 from stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio
 
@@ -55,12 +55,21 @@ def read_registry(path):
         raise MaintenanceError(f"Invalid version 1 registry: {path}")
     entries = data["entries"]
     download = data.get("download", {})
+    if not isinstance(download, dict):
+        raise MaintenanceError("download must be an object")
     jobs = download.get("concurrency", 64)
     concurrent_assets = download.get("concurrentAssets", 4)
     if type(concurrent_assets) is not int or not 1 <= concurrent_assets <= 4:
         raise MaintenanceError("download.concurrentAssets must be an integer between 1 and 4")
     if type(jobs) is not int or not 1 <= jobs <= 64:
         raise MaintenanceError("download.concurrency must be an integer between 1 and 64")
+    idm = None
+    if "idm" in download:
+        options = download["idm"]
+        if (not isinstance(options, dict) or options.keys() != {"executable", "cache"}
+                or not all(isinstance(value, str) and Path(value).is_absolute() for value in options.values())):
+            raise MaintenanceError("download.idm requires absolute executable and cache paths")
+        idm = IdmDownload(Path(options["executable"]), Path(options["cache"]))
     for name, entry in entries.items():
         if (name not in PRODUCTS or entry.get("kind") != ("mcp" if name in {"rea", "codegraph"} else "dependency")
                 or entry["source"]["type"] != PRODUCTS[name]):
@@ -71,7 +80,7 @@ def read_registry(path):
         if (not isinstance(dependencies, list) or len(set(dependencies)) != len(dependencies)
                 or not set(dependencies) <= entries.keys()):
             raise MaintenanceError(f"Invalid dependency references in {name}")
-    return entries, jobs, concurrent_assets
+    return entries, jobs, concurrent_assets, idm
 
 
 def dependency_scope(entries, target):
@@ -416,7 +425,7 @@ def dependency_groups(names):
     return {name: group for group in groups for name in group}
 
 
-def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, rea_error=False):
+def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, rea_error=False, idm=None):
     updates = {
         name: plan.releases[name] for name, row in plan.rows.items()
         if name not in {"rea", "codegraph"} and row["status"] == "update_available"
@@ -448,8 +457,7 @@ def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, r
     assets = prepare_assets(updates)
     # The download run owns the progress log. Each group owns its installation journal.
     with new_run(root, tuple(plan.rows[name] for name in updates), publish_journal=False) as progress:
-        directory = progress.path / "downloads"
-        directory.mkdir()
+        directory = idm.new_directory() if idm is not None else progress.path / "downloads"
         def stage(name, transfer):
             archive = transfer.result()
             payload = stage_dependency(name, entries[name], updates[name], paths[name], archive)
@@ -458,7 +466,7 @@ def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, r
 
         completed = Queue()
         with ThreadPoolExecutor(max_workers=concurrent_assets) as staging, stream_assets(
-            assets, directory, concurrency, concurrent_assets, progress.event,
+            assets, directory, concurrency, concurrent_assets, progress.event, idm=idm,
         ) as downloads:
             def stage_finished_download(transfer):
                 name = downloads[transfer]
@@ -500,7 +508,7 @@ def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, r
                         plan.rows[member].setdefault("cleanup_pending", []).append({
                             "path": str(prepared[member][1].parent), "reason": str(exc),
                         })
-        if not any(directory.iterdir()):
+        if (idm is None or prepared.keys() == updates.keys()) and not any(directory.iterdir()):
             directory.rmdir()
         progress.journal.unlink()
 
@@ -523,7 +531,7 @@ def registration_paths(entries):
     return paths
 
 
-def update(entries, scope, local_only, root, concurrency, concurrent_assets, skills_root=None):
+def update(entries, scope, local_only, root, concurrency, concurrent_assets, skills_root=None, *, idm=None):
     if os.path.lexists(root) and (is_link(root) or not root.is_dir()):
         raise MaintenanceError(f"Unsafe software maintenance directory: {root}")
     with skill_update_lock(root):
@@ -551,7 +559,7 @@ def update(entries, scope, local_only, root, concurrency, concurrent_assets, ski
                 rea_error = True
         try:
             check_active_journal(root)
-            apply_dependencies(entries, plan, root, concurrency, concurrent_assets, rea_error=rea_error)
+            apply_dependencies(entries, plan, root, concurrency, concurrent_assets, rea_error=rea_error, idm=idm)
         except ERRORS as exc:
             for name in dependency_names:
                 if plan.rows[name]["status"] == "update_available":
@@ -598,7 +606,7 @@ def cli(argv=None):
         if not os.path.lexists(args.registry):
             rows = [result("__registry__", "skipped", reason="registry_missing", path=str(args.registry))]
         else:
-            entries, concurrency, concurrent_assets = read_registry(args.registry)
+            entries, concurrency, concurrent_assets, idm = read_registry(args.registry)
             scope = dependency_scope(entries, args.entry)
             local_only = bool(scope - {"codegraph"}) and (
                 entries.get("rea", {}).get("updatePolicy") == "local-only"
@@ -610,7 +618,8 @@ def cli(argv=None):
                 if os.name != "nt":
                     raise MaintenanceError("Software installation is currently supported on Windows")
                 root = args.registry.parent.parent / "mcp-maintenance"
-                rows = update(entries, scope, local_only, root, concurrency, concurrent_assets, args.registry.parent)
+                rows = update(entries, scope, local_only, root, concurrency, concurrent_assets,
+                              args.registry.parent, idm=idm)
     except ERRORS as exc:
         rows = [result("__maintenance__", "error", error=str(exc))]
     if args.json:
