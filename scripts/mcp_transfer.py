@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
@@ -36,23 +37,19 @@ class Asset:
 _RETRYABLE_CURL_CODES = {5, 6, 7, 18, 28, 35, 52, 55, 56}
 _RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 _ATTEMPTS = 4
-_PROGRESS_INTERVAL = 5
+_PROGRESS_INTERVAL = 15
 _MIN_RANGE_SIZE = 1024 * 1024
 _MIN_PARALLEL_SIZE = 8 * _MIN_RANGE_SIZE
 _MAX_DOWNLOAD_CONNECTIONS = 64
 
 
-def download_assets(
-    assets: Sequence[Asset],
-    directory: Path,
-    concurrency: int,
-    event: Callable[..., None],
-) -> dict[str, Path]:
-    """Download one asset at a time, splitting larger assets into HTTP ranges."""
-    if not assets:
-        return {}
+@contextmanager
+def stream_assets(assets, directory, concurrency, concurrent_assets, event):
+    """Start rolling downloads and expose each future with its asset name."""
     if type(concurrency) is not int or not 1 <= concurrency <= _MAX_DOWNLOAD_CONNECTIONS:
         raise TransferError(f"Download concurrency must be between 1 and {_MAX_DOWNLOAD_CONNECTIONS}.")
+    if type(concurrent_assets) is not int or not 1 <= concurrent_assets <= 4:
+        raise TransferError("Concurrent downloads must be between 1 and 4.")
     _validate_assets(assets)
     curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
     if not curl:
@@ -61,15 +58,30 @@ def download_assets(
     if _is_link(directory):
         raise TransferError(f"Download directory is a link: {directory}")
 
-    stop = threading.Event()
-    result = {}
-    for asset in assets:
+    event_lock = threading.Lock()
+    stops = {asset.name: threading.Event() for asset in assets}
+
+    def publish(phase, **fields):
+        with event_lock:
+            event(phase, **fields)
+
+    def download(asset):
         try:
-            result[asset.name] = _download(curl, asset, directory, concurrency, event, stop)
+            path = _download(curl, asset, directory, concurrency, publish, stops[asset.name])
         except (OSError, TransferError) as exc:
-            event("download_failed", name=asset.name, error_message=str(exc))
+            publish("download_failed", name=asset.name, error_message=str(exc))
             raise TransferError(f"{asset.name}: {exc}") from exc
-    return result
+        return path
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrent_assets) as workers:
+        jobs = {workers.submit(download, asset): asset.name for asset in assets}
+        try:
+            yield jobs
+        finally:
+            for stop in stops.values():
+                stop.set()
+            for task in jobs:
+                task.cancel()
 
 
 def _validate_assets(assets: Sequence[Asset]) -> None:
@@ -214,9 +226,10 @@ def _download_ranges(curl, asset, partial, size, segments, event, stop):
                     now = time.monotonic()
                     if not pending or now - previous_time >= _PROGRESS_INTERVAL:
                         downloaded = sum(part.stat().st_size for part in parts)
+                        elapsed = now - previous_time
+                        speed = round(max(0, downloaded - previous_size) / elapsed) if elapsed > 0 else 0
                         publish("download_progress", name=asset.name, path=str(partial),
-                                bytes_downloaded=downloaded, bytes_total=size,
-                                bytes_per_second=round(max(0, downloaded - previous_size) / (now - previous_time)))
+                                bytes_downloaded=downloaded, bytes_total=size, bytes_per_second=speed)
                         previous_size, previous_time = downloaded, now
             except BaseException:
                 stop.set()
@@ -260,12 +273,12 @@ def _transfer_attempt(
             try:
                 while True:
                     try:
-                        code = process.wait(timeout=_PROGRESS_INTERVAL)
+                        code = process.wait(timeout=1)
                         break
                     except subprocess.TimeoutExpired:
                         if stop.is_set():
                             raise TransferError("Download cancelled.")
-                        if byte_range:
+                        if byte_range or time.monotonic() - previous_time < _PROGRESS_INTERVAL:
                             continue
                         size = partial.stat().st_size
                         now = time.monotonic()

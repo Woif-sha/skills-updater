@@ -37,6 +37,7 @@ class UpdateRun:
     def __init__(self, path):
         self.path = path
         self.log = path / "events.jsonl"
+        self._event_lock = threading.Lock()
         self.journal = path / "journal.json"
         self.state = {"state": "preparing", "changes": [], "retired": []}
         self.save()
@@ -46,10 +47,11 @@ class UpdateRun:
 
     def event(self, phase, **fields):
         line = json.dumps({"phase": phase, **fields}, ensure_ascii=False, default=str)
-        with self.log.open("a", encoding="utf-8") as stream:
-            stream.write(line + "\n")
-        if phase != "download_progress":
-            print(line, file=sys.stderr, flush=True)
+        with self._event_lock:
+            with self.log.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+            if phase != "download_progress" or os.environ.get("SKILLS_UPDATER_COORDINATED") == "1":
+                print(line, file=sys.stderr, flush=True)
 
     def state_is(self, state):
         self.state["state"] = state
@@ -276,17 +278,24 @@ def registered_environment_paths(entries):
     return paths
 
 
-def install_dependencies(entries, updates, paths, files, server, operation, verify):
-    staged = {}
-    targets = {}
-    for name, item in updates.items():
-        destination_path = destination(name, item, entries[name]["installation"], paths[name])
-        allowed = Path(entries[name]["installation"].get("root", destination_path.parent)).absolute()
-        if (not destination_path.is_absolute() or not destination_path.is_relative_to(allowed)
-                or destination_path.resolve() != destination_path.absolute()):
-            raise MaintenanceError(f"Installation escapes its configured root: {destination_path}")
-        targets[name] = destination_path
-        staged[name] = copy_stage(files[name], destination_path)
+def stage_dependency(name, entry, item, current, archive):
+    installation = entry["installation"]
+    target = destination(name, item, installation, current)
+    allowed = Path(installation.get("root", target.parent)).absolute()
+    if (not target.is_absolute() or not target.is_relative_to(allowed)
+            or target.resolve() != target.absolute()):
+        raise MaintenanceError(f"Installation escapes its configured root: {target}")
+    return target, copy_stage(archive, target)
+
+
+def install_dependencies(entries, updates, paths, files, server, operation, verify, *, prepared=None):
+    if prepared is None:
+        prepared = {
+            name: stage_dependency(name, entries[name], item, paths[name], files[name])
+            for name, item in updates.items()
+        }
+    targets = {name: prepared[name][0] for name in updates}
+    staged = {name: prepared[name][1] for name in updates}
     java = staged.get("jdk") or paths.get("jdk")
     for name, item in updates.items():
         verify_payload(name, staged[name], item.version, java)

@@ -35,7 +35,7 @@ These are the single normative definitions for every route. Operation workflows 
 
 ## Retry Policy
 
-For Git Skills, retry transient connection failures and inconclusive read-only remote probes on the same entry, source, branch, and update method. Increase the delay between attempts and make at most three additional attempts per failed operation. Stop on success or a confirmed non-transient error such as denied access or invalid provenance.
+The Git Skill batch retries transient connection failures and inconclusive remote probes on the same source, branch, and update method while other sources proceed. Increase the delay between attempts and make at most three additional attempts per failed operation. Stop on success or a confirmed non-transient error such as denied access or invalid provenance.
 
 Before repeating an update, use its structured result and installed state to confirm it failed before mutation or rolled back completely. Report committed results as applied. If a journal remains, report its path and stop, preserving the journal and metadata for recovery. If retries are exhausted, report the attempt count and last error.
 

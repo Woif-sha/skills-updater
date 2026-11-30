@@ -22,6 +22,7 @@ if __package__:
     )
     from .i18n import get_i18n, t
     from .skills_registry import sync_registry, update_registry_entries
+    from .skill_batch import batch_items
     from .stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio
 else:
     sys.path.insert(0, str(Path(__file__).parent))
@@ -36,6 +37,7 @@ else:
     )
     from i18n import get_i18n, t  # noqa: E402
     from skills_registry import sync_registry, update_registry_entries  # noqa: E402
+    from skill_batch import batch_items  # noqa: E402
     from stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio  # noqa: E402
 
 
@@ -72,11 +74,11 @@ def probe_updates(filter_skill: Optional[str] = None) -> tuple[dict, list[SkillI
     results: list[SkillInfo] = []
     registry_updates: dict[str, dict[str, object]] = {}
 
-    for name, entry in registry["entries"].items():
-        if filter_skill and name != filter_skill:
-            continue
-
-        info = _entry_to_skill_info(entry)
+    selected = [(name, entry) for name, entry in registry["entries"].items()
+                if not filter_skill or name == filter_skill]
+    probes = batch_items(selected, lambda _name, entry: _entry_to_skill_info(entry))
+    for name, _ in selected:
+        info = probes[name]
         results.append(info)
         fields: dict[str, object] = {
             "remoteVersion": info.remote_version,

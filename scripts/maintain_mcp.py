@@ -10,21 +10,24 @@ import re
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from queue import Queue
 
 from agent_skill_updater import AgentSkillUpdaterError, skill_update_lock
 from mcp_install import (
     UpdateRun, cleanup, clear_staging, install_dependencies, read_journals,
-    registered_environment_paths, verify_mcp, write_atomic,
+    registered_environment_paths, stage_dependency, verify_mcp, write_atomic,
 )
 from mcp_local import (
     MaintenanceError, NotInstalled, dependency_installation, is_link, lookup, read_config,
     read_json, run, server_installation,
 )
 from mcp_sources import Release, node_engine_accepts, resolve_release, version_key
-from mcp_transfer import Asset, download_assets
+from mcp_transfer import Asset, stream_assets
+from skills_registry import registry_update_lock
 from stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio
 
 PRODUCTS = {
@@ -51,7 +54,11 @@ def read_registry(path):
             or data["version"] != 1 or not isinstance(data.get("entries"), dict)):
         raise MaintenanceError(f"Invalid version 1 registry: {path}")
     entries = data["entries"]
-    jobs = data.get("download", {}).get("concurrency", 64)
+    download = data.get("download", {})
+    jobs = download.get("concurrency", 64)
+    concurrent_assets = download.get("concurrentAssets", 4)
+    if type(concurrent_assets) is not int or not 1 <= concurrent_assets <= 4:
+        raise MaintenanceError("download.concurrentAssets must be an integer between 1 and 4")
     if type(jobs) is not int or not 1 <= jobs <= 64:
         raise MaintenanceError("download.concurrency must be an integer between 1 and 64")
     for name, entry in entries.items():
@@ -64,7 +71,7 @@ def read_registry(path):
         if (not isinstance(dependencies, list) or len(set(dependencies)) != len(dependencies)
                 or not set(dependencies) <= entries.keys()):
             raise MaintenanceError(f"Invalid dependency references in {name}")
-    return entries, jobs
+    return entries, jobs, concurrent_assets
 
 
 def dependency_scope(entries, target):
@@ -116,11 +123,6 @@ class Plan:
     paths: dict[str, Path] = field(default_factory=dict)
     servers: dict = field(default_factory=dict)
 
-    def observe(self, name, installed, path, release):
-        self.releases[name] = release
-        self.paths[name] = path
-        self.rows[name] = compare(name, installed, path, release)
-
 
 def build_plan(entries, scope, local_only):
     plan = Plan()
@@ -146,16 +148,7 @@ def build_plan(entries, scope, local_only):
             _, plan.paths["ghidra"] = dependency_installation("ghidra", entries["ghidra"], rea)
         except ERRORS as exc:
             plan.rows["jdk"] = result("jdk", "error", error=f"Cannot read Ghidra Java requirements: {exc}")
-    for name in PRODUCTS:
-        if name not in scope or name in plan.rows:
-            continue
-        if entries[name].get("updatePolicy") == "local-only" or (name != "codegraph" and local_only):
-            plan.rows[name] = result(name, "local_only")
-            continue
-        if name not in {"rea", "codegraph"} and rea is None:
-            status = "error" if plan.rows.get("rea", {}).get("status") == "error" else "not_installed"
-            plan.rows[name] = result(name, status, error="REA ownership was not verified")
-            continue
+    def probe(name, ghidra_target=None, ghidra_path=None):
         local = path = None
         try:
             if name in plan.servers:
@@ -163,21 +156,49 @@ def build_plan(entries, scope, local_only):
                 local, path = server.version, server.package
             else:
                 local, path = dependency_installation(name, entries[name], rea)
-                plan.paths[name] = path
-            ghidra_target = plan.releases.get("ghidra") if (
-                plan.rows.get("ghidra", {}).get("status") == "update_available"
-            ) else None
-            if name == "jdk" and plan.rows.get("ghidra", {}).get("status") == "error":
-                raise MaintenanceError("Cannot select JDK while Ghidra release resolution is unresolved")
             release = resolve_release(
                 name, entries, local, rea_root=rea.package if rea else None,
-                ghidra_release=ghidra_target, ghidra_root=plan.paths.get("ghidra"),
+                ghidra_release=ghidra_target, ghidra_root=ghidra_path,
             )
-            plan.observe(name, local, path, release)
+            return compare(name, local, path, release), path, release
         except NotInstalled as exc:
-            plan.rows[name] = result(name, "not_installed", local, error=str(exc))
+            return result(name, "not_installed", local, error=str(exc)), path, None
         except ERRORS as exc:
-            plan.rows[name] = result(name, "error", local, error=str(exc))
+            return result(name, "error", local, error=str(exc)), path, None
+
+    def record(name, observation):
+        row, path, release = observation
+        plan.rows[name] = row
+        if path is not None:
+            plan.paths[name] = path
+        if release is not None:
+            plan.releases[name] = release
+
+    with ThreadPoolExecutor(max_workers=4) as probes:
+        pending = {}
+        for name in PRODUCTS:
+            if name not in scope or name in plan.rows:
+                continue
+            if entries[name].get("updatePolicy") == "local-only" or (name != "codegraph" and local_only):
+                plan.rows[name] = result(name, "local_only")
+            elif name not in {"rea", "codegraph"} and rea is None:
+                status = "error" if plan.rows.get("rea", {}).get("status") == "error" else "not_installed"
+                plan.rows[name] = result(name, status, error="REA ownership was not verified")
+            elif name != "jdk":
+                pending[name] = probes.submit(probe, name)
+
+        if "jdk" in scope and "jdk" not in plan.rows:
+            if "ghidra" in pending:
+                record("ghidra", pending.pop("ghidra").result())
+            ghidra_status = plan.rows.get("ghidra", {}).get("status")
+            if ghidra_status == "error":
+                plan.rows["jdk"] = result("jdk", "error", error="Cannot select JDK while Ghidra release resolution is unresolved")
+            else:
+                target = plan.releases.get("ghidra") if ghidra_status == "update_available" else None
+                pending["jdk"] = probes.submit(probe, "jdk", target, plan.paths.get("ghidra"))
+        for name, task in pending.items():
+            record(name, task.result())
+    plan.rows = {name: plan.rows[name] for name in PRODUCTS if name in plan.rows}
     return plan
 
 
@@ -187,12 +208,17 @@ def mark_applied(row, installed, *, restart):
 
 
 @contextmanager
-def new_run(root, rows):
+def new_run(root, rows, *, progress=None, publish_journal=True):
     path = root / f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
     path.mkdir(parents=True)
     operation = UpdateRun(path)
-    for row in rows:
-        row["journal_path"] = str(operation.journal)
+    if publish_journal:
+        for row in rows:
+            row["journal_path"] = str(operation.journal)
+    if progress is not None:
+        operation.event = progress.event
+        yield operation
+        return
     try:
         operation.event("progress_log_opened", log_path=str(operation.log))
         yield operation
@@ -291,7 +317,7 @@ def verify_codegraph_refresh(snapshots):
             write_atomic(path, before)
 
 
-def apply_server(name, entries, plan, root):
+def apply_server(name, entries, plan, root, skills_root=None):
     row, release, before = plan.rows[name], plan.releases[name], plan.servers[name]
     expected = release.version
     current_owner = server_installation(name, entries[name])
@@ -334,8 +360,9 @@ def apply_server(name, entries, plan, root):
                                      env=current.environment(), timeout=90))
             if preview.get("status") not in {"planned", "ready"}:
                 raise MaintenanceError(f"REA Skill setup preview returned {preview.get('status')}")
-            applied = json.loads(run(current.command(*args, "--yes", "--json"),
-                                     env=current.environment(), timeout=90))
+            with registry_update_lock(skills_root, wait=120):
+                applied = json.loads(run(current.command(*args, "--yes", "--json"),
+                                         env=current.environment(), timeout=90))
             if applied.get("status") != "ready":
                 raise MaintenanceError(f"REA Skill setup returned {applied.get('status')}")
         verify_mcp(current, current.version)
@@ -355,22 +382,14 @@ def prepare_assets(updates):
     return assets
 
 
-def apply_dependencies(entries, plan, root, concurrency):
-    updates = {
-        name: plan.releases[name] for name, row in plan.rows.items()
-        if name not in {"rea", "codegraph"} and row["status"] == "update_available"
-    }
-    if not updates:
-        return
-    with new_run(root, tuple(plan.rows[name] for name in updates)) as operation:
-        directory = operation.path / "downloads"
-        directory.mkdir()
-        assets = prepare_assets(updates)
-        files = download_assets(assets, directory, concurrency, operation.event)
-        paths = dict(plan.paths)
-        rea = plan.servers["rea"]
-        if "jdk" not in paths and set(updates) & {"ghidra", "jadx", "apktool"}:
-            _, paths["jdk"] = dependency_installation("jdk", entries["jdk"], rea)
+JAVA_PROVIDERS = {"ghidra", "jdk", "jadx"}
+
+
+def apply_dependency_group(entries, plan, root, updates, paths, prepared, progress):
+    rows = tuple(plan.rows[name] for name in updates)
+    check_active_journal(root)
+    with new_run(root, rows, progress=progress) as operation:
+        rea = server_installation("rea", entries["rea"])
 
         def verify():
             current = server_installation("rea", entries["rea"])
@@ -381,19 +400,110 @@ def apply_dependencies(entries, plan, root, concurrency):
                     raise MaintenanceError(f"{name} reports {actual} after installing {release.version}")
                 plan.rows[name]["install_path"] = str(location)
 
-        payloads = install_dependencies(entries, updates, paths, files, rea, operation, verify)
+        payloads = install_dependencies(entries, updates, paths, {}, rea, operation, verify, prepared=prepared)
         for name, release in updates.items():
             mark_applied(plan.rows[name], release.version, restart=name != "adb")
             operation.event("verified", name=name, version=release.version)
+        return payloads
+
+
+def dependency_groups(names):
+    java = names & JAVA_PROVIDERS
+    if "jdk" in java and "apktool" in names:
+        java.add("apktool")
+    groups = [frozenset(java)] if java else []
+    groups.extend(frozenset({name}) for name in sorted(names - java))
+    return {name: group for group in groups for name in group}
+
+
+def apply_dependencies(entries, plan, root, concurrency, concurrent_assets, *, rea_error=False):
+    updates = {
+        name: plan.releases[name] for name, row in plan.rows.items()
+        if name not in {"rea", "codegraph"} and row["status"] == "update_available"
+    }
+    java_unresolved = any(plan.rows.get(name, {}).get("status") == "error" for name in JAVA_PROVIDERS)
+    if plan.rows.get("jdk", {}).get("status") in {"error", "not_installed", "local_only"}:
+        java_unresolved = java_unresolved or bool(updates.keys() & JAVA_PROVIDERS)
+    for name in tuple(updates):
+        if (rea_error and name != "adb") or (java_unresolved and name in JAVA_PROVIDERS):
+            plan.rows[name].update(status="blocked", error_message="An authoritative REA or Java dependency is unresolved")
+            del updates[name]
+    if not updates:
+        return
+
+    groups = dependency_groups(set(updates))
+    prepared = {}
+    ready = set()
+    paths = dict(plan.paths)
+    if "jdk" not in paths and set(updates) & (JAVA_PROVIDERS | {"apktool"}):
         try:
-            clear_staging(payloads)
-            for path in files.values():
-                path.unlink()
+            _, paths["jdk"] = dependency_installation("jdk", entries["jdk"], plan.servers["rea"])
+        except ERRORS as exc:
+            for name in updates.keys() & (JAVA_PROVIDERS | {"apktool"}):
+                plan.rows[name].update(status="blocked", error_message=str(exc))
+            updates = {name: value for name, value in updates.items() if plan.rows[name]["status"] == "update_available"}
+            if not updates:
+                return
+            groups = dependency_groups(set(updates))
+    assets = prepare_assets(updates)
+    # The download run owns the progress log. Each group owns its installation journal.
+    with new_run(root, tuple(plan.rows[name] for name in updates), publish_journal=False) as progress:
+        directory = progress.path / "downloads"
+        directory.mkdir()
+        def stage(name, transfer):
+            archive = transfer.result()
+            payload = stage_dependency(name, entries[name], updates[name], paths[name], archive)
+            archive.unlink()
+            return payload
+
+        completed = Queue()
+        with ThreadPoolExecutor(max_workers=concurrent_assets) as staging, stream_assets(
+            assets, directory, concurrency, concurrent_assets, progress.event,
+        ) as downloads:
+            def stage_finished_download(transfer):
+                name = downloads[transfer]
+                task = staging.submit(stage, name, transfer)
+                task.add_done_callback(lambda finished: completed.put((name, finished)))
+
+            for transfer in downloads:
+                transfer.add_done_callback(stage_finished_download)
+
+            for _ in downloads:
+                name, task = completed.get()
+                try:
+                    prepared[name] = task.result()
+                except ERRORS as exc:
+                    plan.rows[name].update(status="error", error_message=str(exc))
+                    progress.event("package_failed", name=name, error_message=str(exc))
+                else:
+                    progress.event("staged", name=name, version=updates[name].version)
+                ready.add(name)
+                group = groups[name]
+                if not group <= ready:
+                    continue
+                failed = group - prepared.keys()
+                if failed:
+                    for member in group - failed:
+                        plan.rows[member].update(status="blocked", error_message=f"Installation requires {', '.join(sorted(failed))}")
+                    continue
+                candidates = {member: updates[member] for member in updates if member in group}
+                try:
+                    payloads = apply_dependency_group(entries, plan, root, candidates, paths, prepared, progress)
+                except ERRORS as exc:
+                    for member in group:
+                        plan.rows[member].update(status="error", error_message=str(exc))
+                    continue
+                try:
+                    clear_staging(payloads)
+                except OSError as exc:
+                    for member in group:
+                        plan.rows[member].setdefault("cleanup_pending", []).append({
+                            "path": str(prepared[member][1].parent), "reason": str(exc),
+                        })
+        if not any(directory.iterdir()):
             directory.rmdir()
-        except OSError as exc:
-            for row in (plan.rows[name] for name in updates):
-                row["cleanup_pending"] = [{"path": str(operation.path), "reason": str(exc)}]
-            operation.event("cleanup_pending", path=str(operation.path))
+        progress.journal.unlink()
+
 
 
 def registration_paths(entries):
@@ -413,7 +523,7 @@ def registration_paths(entries):
     return paths
 
 
-def update(entries, scope, local_only, root, concurrency):
+def update(entries, scope, local_only, root, concurrency, concurrent_assets, skills_root=None):
     if os.path.lexists(root) and (is_link(root) or not root.is_dir()):
         raise MaintenanceError(f"Unsafe software maintenance directory: {root}")
     with skill_update_lock(root):
@@ -428,7 +538,7 @@ def update(entries, scope, local_only, root, concurrency):
             plan.rows["rea"].update(status="blocked", error_message="Resolve REA dependency group errors first")
         if plan.rows.get("rea", {}).get("status") == "update_available":
             try:
-                current = apply_server("rea", entries, plan, root)
+                current = apply_server("rea", entries, plan, root, skills_root)
                 plan.servers["rea"] = current
                 dependency_names = scope - {"rea", "codegraph"}
                 refreshed = build_plan(entries, dependency_names, local_only)
@@ -439,18 +549,13 @@ def update(entries, scope, local_only, root, concurrency):
             except ERRORS as exc:
                 plan.rows["rea"].update(status="error", error_message=str(exc))
                 rea_error = True
-        dependency_errors = any(plan.rows[name]["status"] == "error" for name in dependency_names)
-        if not (rea_error or dependency_errors):
-            try:
-                apply_dependencies(entries, plan, root, concurrency)
-            except ERRORS as exc:
-                for name in dependency_names:
-                    if plan.rows[name]["status"] == "update_available":
-                        plan.rows[name].update(status="error", error_message=str(exc))
-        else:
+        try:
+            check_active_journal(root)
+            apply_dependencies(entries, plan, root, concurrency, concurrent_assets, rea_error=rea_error)
+        except ERRORS as exc:
             for name in dependency_names:
                 if plan.rows[name]["status"] == "update_available":
-                    plan.rows[name].update(status="blocked", error_message="Resolve REA dependency group errors first")
+                    plan.rows[name].update(status="error", error_message=str(exc))
         if plan.rows.get("codegraph", {}).get("status") == "update_available":
             try:
                 check_active_journal(root)
@@ -493,7 +598,7 @@ def cli(argv=None):
         if not os.path.lexists(args.registry):
             rows = [result("__registry__", "skipped", reason="registry_missing", path=str(args.registry))]
         else:
-            entries, concurrency = read_registry(args.registry)
+            entries, concurrency, concurrent_assets = read_registry(args.registry)
             scope = dependency_scope(entries, args.entry)
             local_only = bool(scope - {"codegraph"}) and (
                 entries.get("rea", {}).get("updatePolicy") == "local-only"
@@ -505,7 +610,7 @@ def cli(argv=None):
                 if os.name != "nt":
                     raise MaintenanceError("Software installation is currently supported on Windows")
                 root = args.registry.parent.parent / "mcp-maintenance"
-                rows = update(entries, scope, local_only, root, concurrency)
+                rows = update(entries, scope, local_only, root, concurrency, concurrent_assets, args.registry.parent)
     except ERRORS as exc:
         rows = [result("__maintenance__", "error", error=str(exc))]
     if args.json:

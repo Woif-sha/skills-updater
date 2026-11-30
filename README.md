@@ -19,7 +19,7 @@
 - Git。
 - 能访问待安装或更新的 GitHub 仓库。
 - 安装或更新 OpenSpec 生成型 Skill，以及维护 npm 软件时需要 Node.js 和 npm。
-- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包下载需要 `curl` 7.84 或更新版本。安装包逐个下载，支持 HTTP Range 的大包最多 64 路并发。
+- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包下载需要 `curl` 7.84 或更新版本。安装包使用最多 4 个滚动下载槽，支持 HTTP Range 的大包最多 64 路分段。
 
 运行时代码只使用 Python 标准库，不需要执行 `pip install`。
 
@@ -27,7 +27,7 @@
 
 把 `.mcp-list.json` 放在 `~/.agents/skills/`，作为与 `.skills-list.json` 并列的本地配置。填写现有客户端注册路径、软件发布来源、安装位置和版本策略。脚本从实际安装读取当前版本。可参考 [CodeGraph 配置示例](README.en.md#configure-mcp-software)。
 
-全量 Skill 检查和更新会调用同一个软件维护入口。软件检查只读取版本和发布元数据。软件更新并发下载，校验后再应用并验证。标准错误显示阶段进度和临时进度日志路径。更新结束时清理进度日志，最终 JSON 附带事务记录和回收结果。
+全量检查与更新使用 `maintain_all.py check|update --json`，同时运行 Git Skill 与 MCP 软件维护，每 15 秒汇总进度。软件检查只读取版本和发布元数据。软件更新并发下载，校验后再应用并验证。软件单独运行时，标准错误会报告临时进度日志路径。更新结束时清理进度日志，最终 JSON 附带事务记录和回收结果。
 
 旧版本回收以更新记录中的安装归属、确切路径和验证结果为准。最近一组可回退版本继续保留。回收受路径占用或权限阻止时，后续更新调用会复查。参见 [软件维护流程](workflows/maintain-mcp.md)。
 
@@ -76,14 +76,14 @@ $updater = Join-Path $HOME ".agents\skills\skills-updater\scripts"
 python "$updater\sync_skills_registry.py" --json
 
 # 检查全部或单个 Skill
-python "$updater\check_updates.py" --json
+python "$updater\maintain_all.py" check --json
 python "$updater\check_updates.py" --skill zotero-paper-updater --json
 
 # 只检查更新流程，不应用更改
 python "$updater\update_agent_skills.py" --check-only --json
 
 # 更新全部或单个 Skill
-python "$updater\update_agent_skills.py" --json
+python "$updater\maintain_all.py" update --json
 python "$updater\update_agent_skills.py" --skill zotero-paper-updater --json
 
 # 检查名单内的软件或更新 REA 及它的依赖

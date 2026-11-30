@@ -30,6 +30,10 @@ class TransferTests(unittest.TestCase):
             "sha256", hashlib.sha256(data).hexdigest(), len(data),
         )
 
+    def download_one_at_a_time(self, assets, directory, connections):
+        with transfer.stream_assets(assets, directory, connections, 1, self.event) as jobs:
+            return {name: task.result() for task, name in jobs.items()}
+
     def test_large_packages_use_32_or_64_ranges_one_package_at_a_time(self):
         for concurrency in (32, 64):
             with self.subTest(concurrency=concurrency):
@@ -52,7 +56,7 @@ class TransferTests(unittest.TestCase):
                 with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch), mock.patch.multiple(
                     transfer, _MIN_RANGE_SIZE=1, _MIN_PARALLEL_SIZE=8,
                 ):
-                    files = transfer.download_assets(assets, directory, concurrency, self.event)
+                    files = self.download_one_at_a_time(assets, directory, concurrency)
 
                 self.assertEqual(set(files), {"ghidra", "jdk"})
                 for name, path in files.items():
@@ -88,7 +92,7 @@ class TransferTests(unittest.TestCase):
         with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch), mock.patch.object(
             transfer, "_MIN_PARALLEL_SIZE", 1,
         ):
-            files = transfer.download_assets([asset], self.root, 64, self.event)
+            files = self.download_one_at_a_time([asset], self.root, 64)
 
         self.assertEqual(requests, [(asset.url, (0, 0)), (asset.url, None)])
         self.assertEqual(files["jdk"].read_bytes(), b"data")
@@ -106,7 +110,7 @@ class TransferTests(unittest.TestCase):
         with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch), mock.patch.multiple(
             transfer, _MIN_RANGE_SIZE=1, _MIN_PARALLEL_SIZE=1,
         ), self.assertRaisesRegex(transfer.TransferError, "Invalid HTTP range"):
-            transfer.download_assets([asset], self.root, 4, self.event)
+            self.download_one_at_a_time([asset], self.root, 4)
 
         self.assertFalse((self.root / asset.filename).exists())
 
@@ -125,7 +129,7 @@ class TransferTests(unittest.TestCase):
             return 0, 206, "", ""
 
         with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch):
-            files = transfer.download_assets([asset], self.root, 1, self.event)
+            files = self.download_one_at_a_time([asset], self.root, 1)
 
         self.assertEqual(calls, [asset, asset])
         self.assertEqual(files["jdk"].read_bytes(), b"headtail")
@@ -140,7 +144,7 @@ class TransferTests(unittest.TestCase):
 
         with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch) as process:
             with self.assertRaisesRegex(transfer.TransferError, "SHA256 mismatch"):
-                transfer.download_assets([asset], self.root, 1, self.event)
+                self.download_one_at_a_time([asset], self.root, 1)
 
         process.assert_called_once()
         self.assertFalse((self.root / asset.filename).exists())
@@ -150,7 +154,7 @@ class TransferTests(unittest.TestCase):
         asset = self.asset("jdk", b"data")
         with mock.patch.object(transfer, "_transfer_attempt", return_value=(22, 403, "", "")) as attempt:
             with self.assertRaisesRegex(transfer.TransferError, "HTTP 403"):
-                transfer.download_assets([asset], self.root, 1, self.event)
+                self.download_one_at_a_time([asset], self.root, 1)
         attempt.assert_called_once()
 
     def test_zip_rejects_unsafe_members_before_creating_destination(self):

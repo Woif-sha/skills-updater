@@ -1,7 +1,7 @@
 # Check Updates
 
-1. Run `python scripts/check_updates.py --json`, adding `--skill <name>` for a named Skill. Apply the [retry policy](../SKILL.md#retry-policy) to eligible failed checks and classify the final JSON results.
-2. For an all-entry check, run `python scripts/maintain_mcp.py check --json` once. For a named installed `reverse-engineer-anything` check, use `--entry rea` and preserve `local_only`. See [maintain-mcp.md](maintain-mcp.md).
-3. Report the final status of each selected entry. This route ends after reporting.
+1. For a full check, run `python scripts/maintain_all.py check --json` once. It checks Git Skills and MCP software concurrently.
+2. For a named Skill, run `python scripts/check_updates.py --skill <name> --json`. For the installed `reverse-engineer-anything`, also check `python scripts/maintain_mcp.py check --entry rea --json` when its policy permits.
+3. Report the final statuses. The full command emits periodic summaries on stderr and returns separate `skills` and `software` arrays.
 
-For the Skill CLI, exit code `1` can indicate an available update, an error or an empty selection. Read JSON status to distinguish them.
+For the named Skill CLI, exit code `1` can indicate an available update, an error or an empty selection. Read JSON status to distinguish them.

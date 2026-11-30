@@ -76,10 +76,10 @@ def load_registry(skills_root: Optional[Path] = None) -> dict:
     return registry
 
 
-def sync_registry(skills_root: Optional[Path] = None) -> dict:
+def sync_registry(skills_root: Optional[Path] = None, *, wait: float = 0) -> dict:
     root = skills_root or get_agent_skills_dir()
     root.mkdir(parents=True, exist_ok=True)
-    with registry_update_lock(root):
+    with registry_update_lock(root, wait=wait):
         return _sync_registry_unlocked(root)
 
 
@@ -132,10 +132,12 @@ def update_registry_entries(
 
 
 @contextmanager
-def registry_update_lock(skills_root: Optional[Path] = None) -> Iterator[None]:
+def registry_update_lock(
+    skills_root: Optional[Path] = None, *, wait: float = 0,
+) -> Iterator[None]:
     root = skills_root or get_agent_skills_dir()
     root.mkdir(parents=True, exist_ok=True)
-    with skill_update_lock(get_registry_path(root)):
+    with skill_update_lock(get_registry_path(root), wait=wait):
         yield
 
 

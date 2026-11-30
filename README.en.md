@@ -19,7 +19,7 @@ Maintain Skills under `~/.agents/skills` and installed MCP software from a local
 - Git.
 - Network access to the GitHub repositories being installed or updated.
 - Node.js and npm for OpenSpec-generated Skills and npm software maintenance.
-- MCP software maintenance requires Python 3.11 or later. Managed archives use `curl` 7.84 or later. Downloads complete one package at a time, with up to 64 range requests per large package.
+- MCP software maintenance requires Python 3.11 or later. Managed archives use `curl` 7.84 or later. Up to four packages download concurrently, with up to 64 range requests per large package.
 
 The runtime uses only the Python standard library; no `pip install` step is required.
 
@@ -32,7 +32,7 @@ This example selects an existing npm-global CodeGraph registration. Replace the 
 ```json
 {
   "version": 1,
-  "download": { "concurrency": 64 },
+  "download": { "concurrency": 64, "concurrentAssets": 4 },
   "entries": {
     "codegraph": {
       "kind": "mcp",
@@ -55,7 +55,7 @@ This example selects an existing npm-global CodeGraph registration. Replace the 
 }
 ```
 
-All-entry Skill checks and updates call the same software CLI. Checks inspect installed versions and release metadata. Updates download in parallel, verify the assets and apply changes in dependency order. Standard error announces the temporary progress log and phase changes. The updater removes the progress log when the operation exits. The final JSON reports verification, the transaction journal and cleanup.
+Full checks and updates use `maintain_all.py check|update --json` to run the Git Skill batch and MCP software maintenance together. The CLI summarizes progress every 15 seconds. Checks inspect installed versions and release metadata. Updates download in parallel, verify the assets and apply changes in dependency order. Standard error announces the temporary progress log and phase changes. The updater removes the progress log when the operation exits. The final JSON reports verification, the transaction journal and cleanup.
 
 Cleanup uses recorded ownership, exact paths and replacement verification. The latest rollback group is retained. If an old path is occupied or recycling is restricted, the next update checks it again. See the [software maintenance workflow](workflows/maintain-mcp.md).
 
@@ -104,14 +104,14 @@ $updater = Join-Path $HOME ".agents\skills\skills-updater\scripts"
 python "$updater\sync_skills_registry.py" --json
 
 # Check every Skill or one named Skill
-python "$updater\check_updates.py" --json
+python "$updater\maintain_all.py" check --json
 python "$updater\check_updates.py" --skill zotero-paper-updater --json
 
 # Run the update probe without applying changes
 python "$updater\update_agent_skills.py" --check-only --json
 
 # Update every Skill or one named Skill
-python "$updater\update_agent_skills.py" --json
+python "$updater\maintain_all.py" update --json
 python "$updater\update_agent_skills.py" --skill zotero-paper-updater --json
 
 # Check registered software or update REA and its dependencies

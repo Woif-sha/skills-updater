@@ -7,7 +7,7 @@
     "Normal operation routes are complete with SKILL.md and their workflow; do not load repair/review material unless the request explicitly changes or reviews the updater",
     "Multiple independent explicit operations are processed in the user's stated order",
     "mark-local-only already includes its same-target sync and check; do not select duplicate sync-registry or check-updates routes unless repetition is explicit",
-    "Default invocation and all-entry Skill checks or updates include software maintenance once through their workflow. Do not select another MCP route for the same scope.",
+    "Use the single maintain_all.py invocation for default invocation and all-entry checks or updates. It starts both maintenance lanes concurrently.",
     "Select maintain-rea for REA-only maintenance and maintain-codegraph for CodeGraph-only maintenance. The Git Skill workflow handles named Skill checks and updates, including the permitted REA supplement.",
     "Select maintain-mcp for all MCP software or a configured dependency. Preserve read-only scope and local-only boundaries."
   ],

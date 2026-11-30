@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ if __package__:
     )
     from .i18n import get_i18n, t
     from .skills_registry import sync_registry, update_registry_entries
+    from .skill_batch import batch_items
     from .stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio
 else:
     sys.path.insert(0, str(Path(__file__).parent))
@@ -45,6 +47,7 @@ else:
     )
     from i18n import get_i18n, t  # noqa: E402
     from skills_registry import sync_registry, update_registry_entries  # noqa: E402
+    from skill_batch import batch_items  # noqa: E402
     from stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio  # noqa: E402
 
 
@@ -80,6 +83,7 @@ def main() -> None:
     parser.add_argument("--skill", help="Update one skill or skill-pack")
     parser.add_argument("--check-only", action="store_true", help="Do not apply updates")
     parser.add_argument("--json", action="store_true", help="Output JSON")
+    parser.add_argument("--coordinated", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--lang", choices=["en", "zh"], help="Force output language")
     args = parser.parse_args()
 
@@ -87,7 +91,7 @@ def main() -> None:
         get_i18n(args.lang)
 
     try:
-        registry = sync_registry()
+        registry = sync_registry(wait=120) if args.coordinated else sync_registry()
     except AgentSkillRecoveryUncertainError as exc:
         outcome = exc.outcome
         item = _recovery_outcome_item(outcome)
@@ -96,123 +100,14 @@ def main() -> None:
         else:
             print(f"Error: {outcome.error_message}", file=sys.stderr)
         raise SystemExit(1)
-    payload: list[dict[str, object]] = []
-    updated_names: list[str] = []
-    for name, entry in registry["entries"].items():
-        if args.skill and name != args.skill:
-            continue
-
-        probe = _probe_entry(entry)
-        item = {
-            "name": name,
-            "entry_type": entry.get("entryType"),
-            "update_mode": entry.get("updateMode"),
-            "status": probe.status,
-            "installed_base_version": entry.get("installedBaseVersion", "unknown"),
-            "local_version": probe.local_version,
-            "remote_version": probe.remote_version,
-            "git_relation": probe.git_relation,
-            "working_tree_dirty": probe.working_tree_dirty,
-            "action": "none",
-            "error_message": probe.error_message,
-            "applied": False,
-            "installed_state": "unchanged",
-        }
-
-        entry["localVersion"] = probe.local_version
-        entry["remoteVersion"] = probe.remote_version
-        entry["lastStatus"] = probe.status
-        if probe.git_relation is not None:
-            entry["gitRelation"] = probe.git_relation
-        if probe.working_tree_dirty is not None:
-            entry["workingTreeDirty"] = probe.working_tree_dirty
-
-        try:
-            if entry.get("updatePolicy") == LOCAL_ONLY_UPDATE_POLICY:
-                item["action"] = "skipped_local"
-                payload.append(item)
-                continue
-
-            if args.check_only or probe.status == "error":
-                payload.append(item)
-                continue
-
-            if probe.status == "unknown_version":
-                payload.append(item)
-                continue
-
-            source = agent_skill_source_from_registry_entry(entry)
-            if (
-                probe.status == "up_to_date"
-                and entry.get("installedBaseVersion") == probe.remote_version
-            ):
-                payload.append(item)
-                continue
-
-            if probe.status not in {"up_to_date", "update_available"}:
-                payload.append(item)
-                continue
-
-            outcome = apply_observed_update(
-                source,
-                _require_probe_observation(name, probe),
-            )
-            _apply_transaction_outcome(item, outcome)
-            if outcome.version is not None and outcome.installed_state == "committed":
-                item["installed_base_version"] = outcome.version
-                if outcome.action == "fast_forwarded":
-                    item["local_version"] = outcome.version
-                    item["git_relation"] = "equal"
-                    item["working_tree_dirty"] = False
-                elif probe.git_relation is None:
-                    item["local_version"] = outcome.version
-            if outcome.applied:
-                updated_names.append(name)
-        except AgentSkillRecoveryUncertainError as exc:
-            _apply_transaction_outcome(item, exc.outcome)
-        except (AgentSkillUpdaterError, OSError, ValueError) as exc:
-            item["status"] = "error"
-            item["error_message"] = str(exc)
-            item["applied"] = False
-            item["installed_state"] = "unchanged"
-
-        payload.append(item)
-
-    try:
-        refreshed_registry = sync_registry()
-        registry_updates: dict[str, dict[str, object]] = {}
-        for item in payload:
-            refreshed_entry = refreshed_registry["entries"].get(item["name"])
-            if refreshed_entry is None:
-                continue
-            fields: dict[str, object] = {
-                "remoteVersion": item.get("remote_version"),
-                "lastStatus": item["status"],
-                "lastCheckedAt": refreshed_registry["generatedAt"],
-            }
-            if item.get("git_relation") is not None:
-                fields["gitRelation"] = item["git_relation"]
-            if item.get("working_tree_dirty") is not None:
-                fields["workingTreeDirty"] = item["working_tree_dirty"]
-            registry_updates[str(item["name"])] = fields
-        update_registry_entries(
-            registry_updates,
-            Path(refreshed_registry["skillsRoot"]),
-        )
-    except AgentSkillRecoveryUncertainError as exc:
-        payload.append(_recovery_outcome_item(exc.outcome))
-    except (AgentSkillUpdaterError, OSError, ValueError) as exc:
-        payload.append(
-            {
-                "name": "__registry__",
-                "entry_type": "registry",
-                "status": "error",
-                "error_message": str(exc),
-                "applied": False,
-                "action": "none",
-                "installed_state": "unchanged",
-            }
-        )
+    selected = [(name, entry) for name, entry in registry["entries"].items()
+                if not args.skill or name == args.skill]
+    results = batch_items(selected, lambda name, entry: _process_entry(name, entry, args.check_only),
+                          report=args.coordinated)
+    payload = [results[name] for name, _ in selected]
+    updated_names = [str(item["name"]) for item in payload if item["applied"]]
+    if not args.coordinated:
+        publish_results(payload)
 
     if args.json:
         if not payload:
@@ -263,6 +158,116 @@ def main() -> None:
         raise SystemExit(1)
 
     raise SystemExit(0)
+
+
+
+def _process_entry(name, entry, check_only):
+    probe = _probe_entry(entry)
+    item = {
+        "name": name,
+        "entry_type": entry.get("entryType"),
+        "update_mode": entry.get("updateMode"),
+        "status": probe.status,
+        "installed_base_version": entry.get("installedBaseVersion", "unknown"),
+        "local_version": probe.local_version,
+        "remote_version": probe.remote_version,
+        "git_relation": probe.git_relation,
+        "working_tree_dirty": probe.working_tree_dirty,
+        "action": "none",
+        "error_message": probe.error_message,
+        "applied": False,
+        "installed_state": "unchanged",
+    }
+
+    entry["localVersion"] = probe.local_version
+    entry["remoteVersion"] = probe.remote_version
+    entry["lastStatus"] = probe.status
+    if probe.git_relation is not None:
+        entry["gitRelation"] = probe.git_relation
+    if probe.working_tree_dirty is not None:
+        entry["workingTreeDirty"] = probe.working_tree_dirty
+
+    try:
+        if entry.get("updatePolicy") == LOCAL_ONLY_UPDATE_POLICY:
+            item["action"] = "skipped_local"
+            return item
+
+        if check_only or probe.status == "error":
+            return item
+
+        if probe.status == "unknown_version":
+            return item
+
+        source = agent_skill_source_from_registry_entry(entry)
+        if (
+            probe.status == "up_to_date"
+            and entry.get("installedBaseVersion") == probe.remote_version
+        ):
+            return item
+
+        if probe.status not in {"up_to_date", "update_available"}:
+            return item
+
+        outcome = apply_observed_update(
+            source,
+            _require_probe_observation(name, probe),
+        )
+        _apply_transaction_outcome(item, outcome)
+        if outcome.version is not None and outcome.installed_state == "committed":
+            item["installed_base_version"] = outcome.version
+            if outcome.action == "fast_forwarded":
+                item["local_version"] = outcome.version
+                item["git_relation"] = "equal"
+                item["working_tree_dirty"] = False
+            elif probe.git_relation is None:
+                item["local_version"] = outcome.version
+    except AgentSkillRecoveryUncertainError as exc:
+        _apply_transaction_outcome(item, exc.outcome)
+    except (AgentSkillUpdaterError, OSError, ValueError) as exc:
+        item["status"] = "error"
+        item["error_message"] = str(exc)
+        item["applied"] = False
+        item["installed_state"] = "unchanged"
+
+    return item
+
+
+def publish_results(payload):
+    try:
+        refreshed_registry = sync_registry()
+        registry_updates: dict[str, dict[str, object]] = {}
+        for item in payload:
+            refreshed_entry = refreshed_registry["entries"].get(item["name"])
+            if refreshed_entry is None:
+                continue
+            fields: dict[str, object] = {
+                "remoteVersion": item.get("remote_version"),
+                "lastStatus": item["status"],
+                "lastCheckedAt": refreshed_registry["generatedAt"],
+            }
+            if item.get("git_relation") is not None:
+                fields["gitRelation"] = item["git_relation"]
+            if item.get("working_tree_dirty") is not None:
+                fields["workingTreeDirty"] = item["working_tree_dirty"]
+            registry_updates[str(item["name"])] = fields
+        update_registry_entries(
+            registry_updates,
+            Path(refreshed_registry["skillsRoot"]),
+        )
+    except AgentSkillRecoveryUncertainError as exc:
+        payload.append(_recovery_outcome_item(exc.outcome))
+    except (AgentSkillUpdaterError, OSError, ValueError) as exc:
+        payload.append(
+            {
+                "name": "__registry__",
+                "entry_type": "registry",
+                "status": "error",
+                "error_message": str(exc),
+                "applied": False,
+                "action": "none",
+                "installed_state": "unchanged",
+            }
+        )
 
 
 def _apply_transaction_outcome(

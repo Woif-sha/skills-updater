@@ -3,26 +3,36 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import IncompleteRead
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, Iterator, Optional
+
+
+if __package__:
+    from .skill_batch import ACTIVE_BATCH
+else:
+    from skill_batch import ACTIVE_BATCH
 
 
 DEFAULT_USER_AGENT = "skills-updater/1.0"
@@ -177,6 +187,45 @@ METADATA_PHASES = frozenset(
 
 class AgentSkillUpdaterError(Exception):
     """Raised when agent skill update operations fail."""
+
+
+class TransientSkillSourceError(AgentSkillUpdaterError):
+    def __init__(self, message: str, retry_after: float = 0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _batch_request(key, operation):
+    batch = ACTIVE_BATCH.get()
+    if batch is None:
+        return operation()
+    return batch.request(key, operation, TransientSkillSourceError, AgentSkillUpdaterError)
+
+
+def _http_source_error(error: urllib.error.HTTPError, message: str) -> AgentSkillUpdaterError:
+    headers = error.headers or {}
+    retry = headers.get("Retry-After") or ""
+    remaining = headers.get("X-RateLimit-Remaining")
+    if error.code == 403 and remaining == "0":
+        reset = headers.get("X-RateLimit-Reset") or ""
+        if reset.isdecimal():
+            return TransientSkillSourceError(message, max(1, int(reset) - datetime.now(timezone.utc).timestamp() + 1))
+        return TransientSkillSourceError(message, int(retry) if retry.isdecimal() else 60)
+    if error.code in {408, 429, 500, 502, 503, 504} or (error.code == 403 and retry.isdecimal()):
+        return TransientSkillSourceError(message, int(retry) if retry.isdecimal() else 0)
+    return AgentSkillUpdaterError(message)
+
+
+def _git_source_error(message: str) -> AgentSkillUpdaterError:
+    if re.search(r"timed out|network is unreachable|could not resolve|failed to connect|"
+                 r"connection (?:reset|closed)|early eof|unexpected disconnect|\bHTTP (?:429|50[0234])\b",
+                 message, re.IGNORECASE):
+        return TransientSkillSourceError(message)
+    return AgentSkillUpdaterError(message)
+
+
+def _redact_git_diagnostic(message: str) -> str:
+    return re.sub(r"(https?://)[^\s/@]+@", r"\1", message).strip()[:1200]
 
 
 class AgentSkillRecoveryUncertainError(AgentSkillUpdaterError):
@@ -1518,20 +1567,21 @@ def _try_promote_recovery_required(
 
 
 def fetch_remote_commit_sha(repo_url: str) -> str:
-    return _fetch_remote_commit_sha(repo_url)
+    _parse_github_repo(repo_url)
+    identity = canonical_repo_identity(repo_url)
+    return _batch_request(("head", identity), lambda: _fetch_remote_commit_sha(repo_url))
 
 
 def fetch_source_remote_observation(source: AgentSkillSource) -> RemoteObservation:
     _require_remote_probe_ready(source)
     if not source.repo_url:
         raise AgentSkillUpdaterError(f"Skill '{source.name}' is missing repoUrl metadata.")
-    revision = _fetch_remote_commit_sha(source.repo_url)
+    revision = fetch_remote_commit_sha(source.repo_url)
     _require_remote_probe_ready(source)
     if source.source_type == "git-generated" and _is_openspec_source(source):
-        version = _fetch_remote_package_version_at_revision(
-            source.repo_url,
-            revision,
-            "package.json",
+        version = _batch_request(
+            ("package", canonical_repo_identity(source.repo_url), revision),
+            lambda: _fetch_remote_package_version_at_revision(source.repo_url, revision, "package.json"),
         )
         _require_remote_probe_ready(source)
     else:
@@ -1559,13 +1609,12 @@ def _fetch_remote_package_version_at_revision(
         with urllib.request.urlopen(request, timeout=20) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raise AgentSkillUpdaterError(
-            f"Package metadata request failed for {owner}/{repo}@{revision}: HTTP {exc.code}"
-        ) from exc
+        raise _http_source_error(exc, f"Package metadata request failed for {owner}/{repo}@{revision}: HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
-        raise AgentSkillUpdaterError(
-            f"Package metadata request failed for {owner}/{repo}@{revision}: {exc.reason}"
-        ) from exc
+        error = AgentSkillUpdaterError if isinstance(exc.reason, ssl.SSLCertVerificationError) else TransientSkillSourceError
+        raise error(f"Package metadata request failed for {owner}/{repo}@{revision}: {exc.reason}") from exc
+    except (TimeoutError, ConnectionError, IncompleteRead) as exc:
+        raise TransientSkillSourceError(f"Package metadata request failed for {owner}/{repo}@{revision}: {exc}") from exc
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise AgentSkillUpdaterError(
             f"Invalid package metadata for {owner}/{repo}@{revision}: {type(exc).__name__}"
@@ -2044,9 +2093,12 @@ def _git_fetch_remote_branch(
     remote_ref: str,
 ) -> None:
     refspec = f"+refs/heads/{branch}:{remote_ref}"
-    _run(
-        ["git", "-C", str(repo_dir), "fetch", "--quiet", "--no-tags", repo_url, refspec],
-        cwd=repo_dir,
+    _batch_request(
+        ("fetch", repo_dir.resolve(), canonical_repo_identity(repo_url), refspec),
+        lambda: _run(
+            ["git", "-C", str(repo_dir), "fetch", "--quiet", "--no-tags", repo_url, refspec],
+            cwd=repo_dir,
+        ),
     )
 
 
@@ -5861,7 +5913,7 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 @contextmanager
-def skill_update_lock(skill_dir: Path) -> Iterator[None]:
+def skill_update_lock(skill_dir: Path, *, wait: float = 0) -> Iterator[None]:
     lock_root = _safe_direct_child_directory(
         skill_dir.parent,
         ".skills-updater-locks",
@@ -5890,19 +5942,27 @@ def skill_update_lock(skill_dir: Path) -> Iterator[None]:
             handle.write(b"\0")
             handle.flush()
         handle.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise AgentSkillUpdaterError(
-                f"Skill '{skill_dir.name}' is already being updated by another process."
-            ) from exc
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                if remaining <= 0:
+                    raise AgentSkillUpdaterError(
+                        f"Skill '{skill_dir.name}' is already being updated by another process."
+                    ) from exc
+                time.sleep(min(0.2, remaining))
         try:
             yield
         finally:
@@ -5951,7 +6011,7 @@ def _stage_openspec_generated_skill(
         raise AgentSkillUpdaterError(f"Generated skill '{source.name}' is missing repoUrl metadata.")
     repo_url = source.repo_url
     _require_remote_probe_ready(source)
-    exact_revision = revision or _fetch_remote_commit_sha(repo_url)
+    exact_revision = revision or fetch_remote_commit_sha(repo_url)
     exact_revision = _require_git_commit(
         exact_revision,
         f"Generated skill '{source.name}' source revision",
@@ -6011,33 +6071,44 @@ def _download_repo_archive(
 ) -> Path:
     commit = _require_git_commit(ref, f"Archive download for {owner}/{repo}")
     archive_url = f"https://codeload.github.com/{owner}/{repo}/zip/{commit}"
-    request = urllib.request.Request(archive_url, headers={"User-Agent": DEFAULT_USER_AGENT})
     temp_root.mkdir(parents=True, exist_ok=True)
+    batch = ACTIVE_BATCH.get()
+    if batch is None:
+        zip_path = temp_root / f"{repo}-{commit}.zip"
+        _fetch_archive(archive_url, zip_path)
+    else:
+        key = ("archive", owner.casefold(), repo.casefold(), commit)
+        zip_path = batch.directory / f"{hashlib.sha256(repr(key).encode()).hexdigest()}.zip"
+        _batch_request(key, lambda: _fetch_archive(archive_url, zip_path))
 
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = response.read()
-    except urllib.error.HTTPError as exc:
-        raise AgentSkillUpdaterError(
-            f"Download failed for {owner}/{repo}@{commit}: HTTP {exc.code}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise AgentSkillUpdaterError(
-            f"Download failed for {owner}/{repo}@{commit}: {exc.reason}"
-        ) from exc
-
-    zip_path = temp_root / f"{repo}-{commit}.zip"
-    zip_path.write_bytes(payload)
     extract_dir = temp_root / f"{repo}-{commit}"
     extract_dir.mkdir(parents=True, exist_ok=False)
-    with zipfile.ZipFile(zip_path) as archive:
-        _validate_zip_members(archive, extract_dir, payload_subpath=payload_subpath)
-        archive.extractall(extract_dir)
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            _validate_zip_members(archive, extract_dir, payload_subpath=payload_subpath)
+            archive.extractall(extract_dir)
+    except zipfile.BadZipFile as exc:
+        raise AgentSkillUpdaterError(f"Invalid archive for {owner}/{repo}@{commit}: {exc}") from exc
 
     extracted_entries = list(extract_dir.iterdir())
     if len(extracted_entries) != 1 or not extracted_entries[0].is_dir():
         raise AgentSkillUpdaterError(f"Unexpected archive layout for {owner}/{repo}@{commit}.")
     return extracted_entries[0]
+
+
+def _fetch_archive(archive_url: str, destination: Path) -> None:
+    request = urllib.request.Request(archive_url, headers={"User-Agent": DEFAULT_USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = response.read()
+    except urllib.error.HTTPError as exc:
+        raise _http_source_error(exc, f"Download failed for {archive_url}: HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        error = AgentSkillUpdaterError if isinstance(exc.reason, ssl.SSLCertVerificationError) else TransientSkillSourceError
+        raise error(f"Download failed for {archive_url}: {exc.reason}") from exc
+    except (TimeoutError, ConnectionError, IncompleteRead) as exc:
+        raise TransientSkillSourceError(f"Download failed for {archive_url}: {exc}") from exc
+    destination.write_bytes(payload)
 
 
 def _validate_zip_members(
@@ -6369,12 +6440,16 @@ def _fetch_remote_commit_sha(repo_url: str) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=30,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"},
         )
         if result.returncode != 0:
-            raise AgentSkillUpdaterError(
+            raise _git_source_error(
                 f"Unable to resolve remote commit for {remote_url}: "
-                f"git ls-remote exited {result.returncode}."
+                f"git ls-remote exited {result.returncode}. {_redact_git_diagnostic(result.stderr or '')}"
             )
+    except subprocess.TimeoutExpired as exc:
+        raise TransientSkillSourceError(f"git ls-remote timed out for {remote_url}") from exc
     except OSError as exc:
         raise AgentSkillUpdaterError(
             f"Unable to resolve remote commit for {remote_url}: "
@@ -6382,7 +6457,7 @@ def _fetch_remote_commit_sha(repo_url: str) -> str:
         ) from exc
     lines = result.stdout.strip().splitlines()
     if len(lines) != 1:
-        raise AgentSkillUpdaterError(
+        raise TransientSkillSourceError(
             f"Unable to resolve remote commit for {remote_url}: unexpected git ls-remote output."
         )
     fields = lines[0].split()
@@ -6396,16 +6471,24 @@ def _fetch_remote_commit_sha(repo_url: str) -> str:
 def _run(command: list[str], cwd: Path) -> None:
     if len(command) >= 3 and command[0] == "git" and command[1] == "-C":
         _validate_git_control_entry(Path(command[2]))
-    result = subprocess.run(
-        _resolve_command(command),
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    fetch = command[:2] == ["git", "-C"] and command[3:4] == ["fetch"]
+    options = {"timeout": 30, "env": {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"}} if fetch else {}
+    try:
+        result = subprocess.run(
+            _resolve_command(command),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **options,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TransientSkillSourceError(f"git fetch timed out for {cwd}") from exc
     if result.returncode != 0:
         message = result.stderr.strip() or result.stdout.strip() or "Command failed"
+        if fetch:
+            raise _git_source_error(_redact_git_diagnostic(message))
         raise AgentSkillUpdaterError(message)
 
 

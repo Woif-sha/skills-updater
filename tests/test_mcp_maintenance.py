@@ -7,6 +7,7 @@ import json
 from contextlib import ExitStack, redirect_stderr
 import subprocess
 import sys
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +17,7 @@ from zipfile import ZipFile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from maintain_mcp import compare, dependency_scope, MaintenanceError, new_run
+from maintain_mcp import Plan, apply_dependencies, compare, dependency_scope, MaintenanceError, new_run
 from mcp_install import UpdateRun, cleanup, install_dependencies
 from mcp_local import Client
 from mcp_sources import Release
@@ -92,6 +93,54 @@ class McpMaintenanceTests(unittest.TestCase):
             self.assertTrue(row["applied"])
             self.assertEqual(row["cleanup_pending"], [{"path": str(operation.log), "reason": "locked"}])
             self.assertIn("progress_cleanup_failed", events.getvalue())
+
+    def test_adb_installs_while_ghidra_downloads_and_java_failure_is_isolated(self):
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            root = Path(temporary)
+            adb_applied = threading.Event()
+            names = ("ghidra", "jdk", "jadx", "adb")
+            entries = {name: {} for name in names}
+            releases = {
+                name: Release("12.2", f"https://example.test/{name}.zip", f"{name}.zip",
+                              "sha256", "0" * 64)
+                for name in names
+            }
+            plan = Plan(rows={name: {"status": "update_available"} for name in names},
+                        releases=releases, paths={name: root / name for name in names})
+            applied = []
+
+            def transfer(_curl, asset, directory, _connections, _emit, _stop):
+                if asset.name == "ghidra":
+                    self.assertTrue(adb_applied.wait(4))
+                    raise OSError("digest mismatch")
+                path = directory / asset.filename
+                path.touch()
+                return path
+
+            def publish(_entries, state, _root, updates, _paths, _staged, _progress):
+                names = set(updates)
+                applied.append(names)
+                self.assertEqual(names, {"adb"})
+                state.rows["adb"].update(applied=True, status="up_to_date")
+                adb_applied.set()
+                return ()
+
+            def stage(name, _entry, _release, current, _archive):
+                return current, root / f"staged-{name}"
+
+            with patch("mcp_transfer._download", side_effect=transfer), patch(
+                "mcp_transfer.shutil.which", return_value="curl",
+            ), patch("maintain_mcp.stage_dependency", side_effect=stage), patch(
+                "maintain_mcp.apply_dependency_group", side_effect=publish,
+            ):
+                apply_dependencies(entries, plan, root / "runs", 64, 4)
+
+            self.assertEqual(applied, [{"adb"}])
+            self.assertTrue(plan.rows["adb"]["applied"])
+            self.assertEqual(plan.rows["ghidra"]["status"], "error")
+            self.assertEqual(plan.rows["jdk"]["status"], "blocked")
+            self.assertEqual(plan.rows["jadx"]["status"], "blocked")
+            self.assertEqual(list((root / "runs").glob("*/events.jsonl")), [])
 
     def test_matching_software_version_is_skipped(self):
         row = compare("adb", "37.0.3", Path("ADB"), Release("37.0.3"))
