@@ -1,6 +1,6 @@
 # Skills Updater
 
-Install, inspect, transactionally update, and register Skills under `~/.agents/skills`.
+Maintain Skills under `~/.agents/skills` and installed MCP software from a local list.
 
 [中文](README.md)
 
@@ -18,15 +18,46 @@ Install, inspect, transactionally update, and register Skills under `~/.agents/s
 - Python 3.10 or newer.
 - Git.
 - Network access to the GitHub repositories being installed or updated.
-- Node.js and npm when installing or updating an OpenSpec-generated Skill, or maintaining REA.
+- Node.js and npm for OpenSpec-generated Skills and npm software maintenance.
+- MCP software maintenance requires Python 3.11 or later. Downloads of managed archives use the system `curl`.
 
 The runtime uses only the Python standard library; no `pip install` step is required.
 
-When this Skill handles a check or update, the agent also follows the [REA maintenance workflow](workflows/maintain-rea.md) to inspect the owning npm version and refresh its bundled Skill. The Python CLI's Git registry still reports a REA Skill without Git metadata as `unknown_version`.
+## Configure MCP Software
 
-All-entry checks and updates also include installed or registered [CodeGraph](workflows/maintain-codegraph.md): the agent checks its official release, actual launcher and agent integration, and uses its maintenance commands. The npm installation route needs npm; CodeGraph bundles its analysis runtime rather than relying on the system Node.js major version.
+Place `.mcp-list.json` under `~/.agents/skills/` beside `.skills-list.json`. Record existing client registrations, software sources, installation locations and version policies. The CLI reads installed versions from the actual launchers and files.
 
-REA maintenance aligns existing clients, including Codex and WorkBuddy, and their bundled Skills with the system nvm installation. After upgrade verification, REA and CodeGraph maintenance removes superseded packages, command shims and npm displacement residue while retaining runtimes, project indexes and configuration backups. Cleanup blocked by an occupied file or deletion restriction is reported as incomplete.
+This example selects an existing npm-global CodeGraph registration. Replace the path with your actual Codex config path.
+
+```json
+{
+  "version": 1,
+  "download": { "concurrency": 4 },
+  "entries": {
+    "codegraph": {
+      "kind": "mcp",
+      "source": {
+        "type": "npm",
+        "package": "@colbymchenry/codegraph",
+        "repository": "https://github.com/colbymchenry/codegraph"
+      },
+      "versionPolicy": { "mode": "latest-stable" },
+      "installation": { "method": "npm-global", "registeredLauncher": "codex" },
+      "clients": {
+        "codex": {
+          "path": "C:/Users/example/.codex/config.toml",
+          "serverKey": "mcp_servers.codegraph"
+        }
+      },
+      "dependencies": []
+    }
+  }
+}
+```
+
+All-entry Skill checks and updates call the same software CLI. Checks inspect installed versions and release metadata. Updates download in parallel, verify the assets and apply changes in dependency order. Phase messages go to standard error. The final JSON reports verification, the progress log and cleanup.
+
+Cleanup uses recorded ownership, exact paths and replacement verification. The latest rollback group is retained. If an old path is occupied or recycling is restricted, the next update checks it again. See the [software maintenance workflow](workflows/maintain-mcp.md).
 
 ## Install Skills Updater
 
@@ -83,13 +114,17 @@ python "$updater\update_agent_skills.py" --check-only --json
 python "$updater\update_agent_skills.py" --json
 python "$updater\update_agent_skills.py" --skill zotero-paper-updater --json
 
+# Check registered software or update REA and its dependencies
+python "$updater\maintain_mcp.py" check --json
+python "$updater\maintain_mcp.py" update --entry rea --json
+
 # Inventory Intervention Records (read-only by default)
 python "$updater\manage_interventions.py" --json
 ```
 
-Check and update commands accept `--lang zh` or `--lang en` for human-readable output. JSON field names remain stable.
+The Skill check and update commands accept `--lang zh` or `--lang en` for human-readable output. Use `--json` for automation.
 
-Every entry point treats `~/.agents/skills` as the canonical installation source and maintains `~/.agents/skills/.skills-list.json`. Do not edit the registry by hand; sync it after changing a Skill directory or `.openskills.json`.
+The Skill commands use `~/.agents/skills` as the canonical installation source. Regenerate `.skills-list.json` with the sync command after changing a Skill directory or `.openskills.json`.
 
 ### Install From GitHub
 

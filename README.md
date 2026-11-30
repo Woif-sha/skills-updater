@@ -1,6 +1,6 @@
 # Skills Updater
 
-为 `~/.agents/skills` 提供 Skill 安装、更新检查、事务化更新和注册表同步。
+维护 `~/.agents/skills` 下的 Skill，以及本机清单中已安装的 MCP 软件。
 
 [English](README.en.md)
 
@@ -18,15 +18,18 @@
 - Python 3.10 或更高版本。
 - Git。
 - 能访问待安装或更新的 GitHub 仓库。
-- 安装或更新 OpenSpec 生成型 Skill，以及维护 REA 时需要 Node.js 和 npm。
+- 安装或更新 OpenSpec 生成型 Skill，以及维护 npm 软件时需要 Node.js 和 npm。
+- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包下载使用系统的 `curl`。
 
 运行时代码只使用 Python 标准库，不需要执行 `pip install`。
 
-通过本 Skill 调用检查或更新时，Agent 会按 [REA 维护流程](workflows/maintain-rea.md) 额外核对 REA 的 npm 版本，并从同一安装刷新配套 Skill。Python CLI 的 Git 来源注册表仍将未提供 Git 元数据的 REA Skill 列为 `unknown_version`。
+## 配置 MCP 软件
 
-全部检查或更新也包含已安装或已注册的 [CodeGraph](workflows/maintain-codegraph.md)：Agent 核对官方发布版本、实际命令入口及代理接入状态，通过官方命令维护。npm 安装途径需要 npm；CodeGraph 自带分析运行时，不依赖系统 Node.js 的主版本。
+把 `.mcp-list.json` 放在 `~/.agents/skills/`，作为与 `.skills-list.json` 并列的本地配置。填写现有客户端注册路径、软件发布来源、安装位置和版本策略。脚本从实际安装读取当前版本。可参考 [CodeGraph 配置示例](README.en.md#configure-mcp-software)。
 
-REA 维护会同步已配置客户端（包括 Codex、WorkBuddy）及其配套 Skill 到系统 nvm 安装。REA 和 CodeGraph 升级验证后会清理已失效的旧包、命令入口及 npm 置换残留；保留运行时、项目索引和配置备份。受占用或删除限制阻止的清理会明确报告为未完成。
+全量 Skill 检查和更新会调用同一个软件维护入口。软件检查只读取版本和发布元数据。软件更新并发下载，校验后再应用并验证。标准错误显示阶段进度，最终 JSON 附带进度日志和回收结果。
+
+旧版本回收以更新记录中的安装归属、确切路径和验证结果为准。最近一组可回退版本继续保留。回收受路径占用或权限阻止时，后续更新调用会复查。参见 [软件维护流程](workflows/maintain-mcp.md)。
 
 ## 安装 Skills Updater
 
@@ -83,13 +86,17 @@ python "$updater\update_agent_skills.py" --check-only --json
 python "$updater\update_agent_skills.py" --json
 python "$updater\update_agent_skills.py" --skill zotero-paper-updater --json
 
+# 检查名单内的软件或更新 REA 及它的依赖
+python "$updater\maintain_mcp.py" check --json
+python "$updater\maintain_mcp.py" update --entry rea --json
+
 # 默认只读列出 Intervention Records
 python "$updater\manage_interventions.py" --json
 ```
 
-检查和更新命令可使用 `--lang zh` 或 `--lang en` 强制指定人类可读输出语言；JSON 字段名保持稳定。
+Skill 检查和更新命令可使用 `--lang zh` 或 `--lang en` 指定人类可读输出语言。自动化调用使用 `--json`。
 
-所有运行入口都以 `~/.agents/skills` 为唯一安装源，并维护 `~/.agents/skills/.skills-list.json`。不要手工编辑注册表；修改 Skill 目录或 `.openskills.json` 后重新运行同步命令。
+Skill 命令以 `~/.agents/skills` 为安装来源。修改 Skill 目录或 `.openskills.json` 后，运行同步命令生成 `.skills-list.json`。
 
 ### 从 GitHub 安装
 

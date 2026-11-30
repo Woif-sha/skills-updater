@@ -1,0 +1,154 @@
+"""MCP maintenance contract tests through the CLI and install transaction."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from maintain_mcp import compare, dependency_scope, MaintenanceError
+from mcp_install import UpdateRun, cleanup, install_dependencies
+from mcp_local import Client
+from mcp_sources import Release
+
+
+class McpMaintenanceTests(unittest.TestCase):
+    def run_cli(self, path, *arguments):
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPTS / "maintain_mcp.py"), *arguments,
+             "--registry", str(path), "--json"],
+            encoding="utf-8", capture_output=True, timeout=15,
+        )
+        return completed.returncode, json.loads(completed.stdout)
+
+    def test_check_does_not_create_state_with_missing_registry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            code, rows = self.run_cli(root / ".mcp-list.json", "check")
+            self.assertEqual(code, 0)
+            self.assertEqual(rows[0]["status"], "skipped")
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_invalid_registry_is_a_json_error_and_does_not_modify_list(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / ".mcp-list.json"
+            raw = '{"version":1,"version":1,"entries":{}}'
+            path.write_text(raw, encoding="utf-8")
+            code, rows = self.run_cli(path, "check")
+            self.assertEqual(code, 1)
+            self.assertEqual(rows[0]["status"], "error")
+            self.assertIn("Duplicate JSON key", rows[0]["error_message"])
+            self.assertEqual(path.read_text(encoding="utf-8"), raw)
+
+    def test_full_scope_rejects_dependency_cycle(self):
+        entries = {"rea": {"dependencies": ["jdk"]}, "jdk": {"dependencies": ["rea"]}}
+        with self.assertRaisesRegex(MaintenanceError, "Dependency cycle"):
+            dependency_scope(entries, None)
+
+    def test_matching_software_version_is_skipped(self):
+        row = compare("adb", "37.0.3", Path("ADB"), Release("37.0.3"))
+        self.assertEqual(row["status"], "up_to_date")
+
+    def test_same_jadx_filename_with_wrong_digest_needs_replacement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "jadx-headless-mcp-0.8.0-all.jar"
+            path.write_bytes(b"not the pinned JAR")
+            release = Release("0.8.0", digest_algorithm="sha256", digest="0" * 64)
+            self.assertEqual(compare("jadx", "0.8.0", path, release)["status"], "update_available")
+
+    def test_toml_change_preserves_other_tables_and_native_client_fields(self):
+        raw = (
+            b'[mcp_servers.rea]\ncommand = "node.exe"\n'
+            b'tool_timeout_sec = 120\n[mcp_servers.rea.env]\nJAVA_HOME = "old"\n'
+            b'[mcp_servers.other]\n# untouched\ncommand = "other"\n'
+        )
+        client = Client("codex", Path("config.toml"), "mcp_servers.rea", raw, {})
+        updated = client.with_settings({"env": {"JAVA_HOME": r"D:\jdk25"}})
+        self.assertIn(b'JAVA_HOME = "D:\\\\jdk25"\n', updated)
+        self.assertIn(b'tool_timeout_sec = 120\n', updated)
+        self.assertEqual(updated.partition(b"[mcp_servers.other]")[2], raw.partition(b"[mcp_servers.other]")[2])
+
+    def test_failed_verification_restores_live_binary_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            live = root / "ADB"
+            live.mkdir()
+            (live / "old").write_bytes(b"original")
+            archive = root / "candidate.zip"
+            with ZipFile(archive, "w") as zipped:
+                zipped.writestr("platform-tools/new", b"candidate")
+            log = root / "run"
+            log.mkdir()
+            operation = UpdateRun(log)
+            entries = {"adb": {"installation": {"root": str(live)}}}
+            server = type("Server", (), {"clients": {}})()
+
+            def fail():
+                self.assertTrue((live / "new").is_file())
+                raise MaintenanceError("MCP verification failed")
+
+            with patch("mcp_install.verify_payload"), patch.object(operation, "event"):
+                with self.assertRaisesRegex(MaintenanceError, "MCP verification failed"):
+                    install_dependencies(entries, {"adb": Release("37.0.3")}, {"adb": live},
+                                         {"adb": archive}, server, operation, fail)
+            self.assertEqual((live / "old").read_bytes(), b"original")
+            self.assertFalse((live / "new").exists())
+            self.assertEqual(json.loads(operation.journal.read_text())["state"], "rolled_back")
+
+    def test_successful_group_retains_the_exact_previous_installation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            live = root / "ADB"
+            live.mkdir()
+            (live / "old").write_bytes(b"original")
+            archive = root / "candidate.zip"
+            with ZipFile(archive, "w") as zipped:
+                zipped.writestr("platform-tools/new", b"candidate")
+            journal_root = root / "run"
+            journal_root.mkdir()
+            operation = UpdateRun(journal_root)
+            entries = {"adb": {"installation": {"root": str(live)}}}
+            server = type("Server", (), {"clients": {}})()
+
+            def verify():
+                self.assertEqual((live / "new").read_bytes(), b"candidate")
+
+            with patch("mcp_install.verify_payload"), patch.object(operation, "event"):
+                install_dependencies(entries, {"adb": Release("37.0.3")}, {"adb": live},
+                                     {"adb": archive}, server, operation, verify)
+            state = json.loads(operation.journal.read_text())
+            self.assertEqual(state["state"], "committed")
+            (retired,) = state["retired"]
+            self.assertEqual(retired["role"], "rollback")
+            self.assertEqual((Path(retired["path"]) / "old").read_bytes(), b"original")
+            self.assertEqual((live / "new").read_bytes(), b"candidate")
+
+    def test_locked_older_artifact_stays_pending_and_latest_rollback_is_protected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            files = []
+            logs = root / "runs"
+            logs.mkdir()
+            for index, version in enumerate(("0.7.0", "0.7.1")):
+                path = root / f"jadx-headless-mcp-{version}-all.jar"
+                path.write_bytes(b"fixture")
+                folder = logs / str(index)
+                folder.mkdir()
+                operation = UpdateRun(folder)
+                operation.register_retired("jadx", path, "rollback")
+                operation.state_is("committed")
+                files.append(path)
+            entries = {"jadx": {"installation": {"root": str(root)}}}
+            with patch("mcp_install.recycle", side_effect=MaintenanceError("occupied")) as recycle:
+                pending = cleanup(logs, entries, [], {"jadx"}, lambda *_a, **_kw: None)
+            recycle.assert_called_once_with(files[0])
+            self.assertEqual(pending, [{"name": "jadx", "path": str(files[0]), "reason": "occupied"}])
+            self.assertTrue(all(path.is_file() for path in files))

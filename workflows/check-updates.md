@@ -1,21 +1,7 @@
 # Check Updates
 
-Use this route for read-only update status.
+1. Run `python scripts/check_updates.py --json`, adding `--skill <name>` for a named Skill. Apply the [retry policy](../SKILL.md#retry-policy) to eligible failed checks and classify the final JSON results.
+2. For an all-entry check, run `python scripts/maintain_mcp.py check --json` once. For a named installed `reverse-engineer-anything` check, use `--entry rea` and preserve `local_only`. See [maintain-mcp.md](maintain-mcp.md).
+3. Report the final status of each selected entry. This route ends after reporting.
 
-## Run
-
-```powershell
-python scripts/check_updates.py --json
-python scripts/check_updates.py --skill <name> --json
-```
-
-1. Match the user's scope exactly.
-2. Run the JSON command. Apply the [retry policy](../SKILL.md#retry-policy) with `--skill <name>` for each eligible failed check. Use the final result for each entry.
-3. Report `up_to_date`, `update_available`, `local_only`, `unknown_version`, and `error` separately.
-4. If the selection includes `reverse-engineer-anything`, also follow the read-only check in [maintain-rea.md](maintain-rea.md).
-5. For an all-entry check, also follow [maintain-codegraph.md](maintain-codegraph.md) if CodeGraph is installed or registered.
-6. Stop after reporting. A check request does not authorize an update.
-
-Exit code `1` means at least one update or error exists, or the selection was empty. Classify it from the JSON payload, never from the exit code alone.
-
-For `local_only`, verify `remote_version` is `null`; no remote probe is permitted.
+For the Skill CLI, exit code `1` can indicate an available update, an error or an empty selection. Read JSON status to distinguish them.
