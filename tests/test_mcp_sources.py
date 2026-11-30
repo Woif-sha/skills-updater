@@ -79,7 +79,7 @@ class McpSourcesTests(unittest.TestCase):
         with patch("scripts.mcp_sources._read_json", return_value=metadata) as lookup:
             release = resolve_release("rea", entries, "6.0.0")
             self.assertEqual(release.node_engine, "^22.23.4")
-            lookup.assert_called_once_with("https://registry.npmjs.org/rea-agents/latest", on_retry=None)
+            lookup.assert_called_once_with("https://registry.npmmirror.com/rea-agents/latest", on_retry=None)
         metadata["repository"]["url"] = "git+https://github.com/example/rea.git"
         with patch("scripts.mcp_sources._read_json", return_value=metadata), self.assertRaisesRegex(
             SourceError, "npm release identity",

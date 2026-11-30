@@ -18,7 +18,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 
-NPM_REGISTRY = "https://registry.npmjs.org"
+NPM_REGISTRY = "https://registry.npmmirror.com"
 _METADATA_LIMIT = 8 * 1024 * 1024
 _METADATA_ATTEMPTS = 4
 _METADATA_RETRY_BUDGET = 300

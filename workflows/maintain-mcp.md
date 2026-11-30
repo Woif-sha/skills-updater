@@ -15,3 +15,5 @@ python scripts/maintain_mcp.py update --entry codegraph --json
 4. Report each local and target version and the result. For updates, include the applied state, verification and cleanup outcomes. A fresh MCP process verifies the launcher. An already running client needs a reconnect before its live session is verified. Report errors from the owning installation without retrying through another source or package manager. A pending recovery journal identifies the changes and backups for the interrupted run. Resolve that run before applying another update.
 
 For bundled-Skill-only refreshes, follow [maintain-rea.md](maintain-rea.md).
+
+REA and CodeGraph use npmmirror for npm release metadata and package downloads. The owning npm installers verify package integrity.

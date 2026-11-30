@@ -25,7 +25,7 @@ from mcp_local import (
     MaintenanceError, NotInstalled, dependency_installation, is_link, lookup, read_config,
     read_json, run, server_installation,
 )
-from mcp_sources import Release, node_engine_accepts, resolve_release, version_key
+from mcp_sources import NPM_REGISTRY, Release, node_engine_accepts, resolve_release, version_key
 from mcp_transfer import Asset, IdmDownload, stream_assets
 from skills_registry import registry_update_lock
 from stdio_utils import JsonArgumentParser, configure_windows_utf8_stdio
@@ -37,7 +37,6 @@ PRODUCTS = {
 }
 MCP_SERVERS = ("rea", "codegraph")
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, AgentSkillUpdaterError)
-NPM_REGISTRY = "https://registry.npmjs.org/"
 
 
 def result(name, status, local=None, remote=None, error=None, **values):
