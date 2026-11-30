@@ -1205,67 +1205,6 @@ class TransactionCoordinatorTests(unittest.TestCase):
             self.assertEqual(outcomes[0].version, version)
             self.assertEqual(outcomes[0].installed_state, "unchanged")
 
-    def test_metadata_publish_failure_returns_verified_rollback(self):
-        import scripts.agent_skill_updater as updater
-
-        remote = "b" * 40
-        base = remote[:12]
-        with tempfile.TemporaryDirectory() as temp_dir:
-            skills_root = Path(temp_dir) / "skills"
-            skill_dir = skills_root / "demo"
-            skill_dir.mkdir(parents=True)
-            (skill_dir / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
-            metadata_path = skill_dir / ".openskills.json"
-            original = json.dumps(
-                {
-                    "source": "example/demo",
-                    "sourceType": "git",
-                    "repoUrl": "https://github.com/example/demo",
-                    "subpath": ".",
-                    "installedBaseVersion": base,
-                }
-            ).encode("utf-8")
-            metadata_path.write_bytes(original)
-            source = updater.AgentSkillSource(
-                "demo",
-                skill_dir,
-                "example/demo",
-                "git",
-                "https://github.com/example/demo",
-                ".",
-                None,
-                None,
-                metadata_path,
-                entry_type="single-skill",
-            )
-            real_publish = updater._publish_metadata_file_if_absent
-            failed = {"value": False}
-
-            def fail_expected_publication(source_path, destination_path):
-                if Path(source_path).name == "metadata.publish" and not failed["value"]:
-                    failed["value"] = True
-                    raise updater.AgentSkillUpdaterError("injected publication failure")
-                return real_publish(source_path, destination_path)
-
-            with mock.patch(
-                "scripts.agent_skill_updater._publish_metadata_file_if_absent",
-                side_effect=fail_expected_publication,
-            ):
-                outcome = updater.apply_observed_update(
-                    source,
-                    updater.RemoteObservation.from_source(
-                        source, revision=remote, version=remote
-                    ),
-                )
-
-            self.assertTrue(failed["value"])
-            self.assertEqual(outcome.status, "error")
-            self.assertEqual(outcome.installed_state, "rolled_back")
-            self.assertFalse(outcome.applied)
-            self.assertIn("injected publication failure", outcome.error_message)
-            self.assertEqual(metadata_path.read_bytes(), original)
-            self.assertEqual(list(skills_root.glob(".demo.transaction-*")), [])
-
     def test_recover_updates_decodes_metadata_v1_without_rewriting_it(self):
         from scripts.agent_skill_updater import recover_updates
 

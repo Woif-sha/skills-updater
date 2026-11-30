@@ -251,8 +251,10 @@ tests/            # 回归规范，不参与 Skill 运行时加载
 
 ## 开发验证
 
+本地运行与改动相关的用例。下面以 Skill 注册表为例。GitHub Actions 的 Windows 作业在发往 `main` 的 PR 和推送到 `main` 时运行全量测试。[CI 工作流](.github/workflows/tests.yml)
+
 ```powershell
-python -m unittest discover -s tests
+python -m unittest discover -s tests -p 'test_skills_registry.py'
 python -m compileall -q scripts tests
 git diff --check
 ```

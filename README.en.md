@@ -279,8 +279,10 @@ tests/            # regression contract, never loaded at Skill runtime
 
 ## Development Validation
 
+Run the affected tests locally. The command below checks the Skill registry. The Windows GitHub Actions job runs the full suite on pull requests into `main` and pushes to `main`. [CI workflow](.github/workflows/tests.yml)
+
 ```powershell
-python -m unittest discover -s tests
+python -m unittest discover -s tests -p 'test_skills_registry.py'
 python -m compileall -q scripts tests
 git diff --check
 ```

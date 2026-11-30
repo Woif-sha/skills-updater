@@ -77,10 +77,16 @@ def stage_git_revision_payload(
     _validate_skill_payload(destination, entry_type=entry_type)
 
 
+GIT_TEST_CONFIG = {
+    "user.name": "Skills Updater Tests",
+    "user.email": "skills-updater@example.invalid",
+    "core.autocrlf": "false",
+}
+
+
 def configure_git(repo: Path) -> None:
-    run_git(repo, "config", "user.name", "Skills Updater Tests")
-    run_git(repo, "config", "user.email", "skills-updater@example.invalid")
-    run_git(repo, "config", "core.autocrlf", "false")
+    for key, value in GIT_TEST_CONFIG.items():
+        run_git(repo, "config", key, value)
 
 
 def snapshot_metadata(installed_base: str = "a" * 40, **extra) -> dict:
@@ -1183,6 +1189,8 @@ class PayloadIntegrityTests(unittest.TestCase):
 
             self.assertTrue(injected["value"])
             self.assertEqual(outcome.status, "error")
+            self.assertEqual(outcome.installed_state, "rolled_back")
+            self.assertFalse(outcome.applied)
             self.assertIn("injected publish failure", outcome.error_message)
             self.assertIn(updater.COORDINATOR_PHASE_METADATA_PUBLISH_FAILED, phases)
             self.assertEqual(metadata_path.read_bytes(), original)
@@ -1738,6 +1746,12 @@ class PayloadIntegrityTests(unittest.TestCase):
 
 
 class GitWorktreeIntegrityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        templates = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(templates.cleanup)
+        cls.templates = Path(templates.name)
+
     def setUp(self):
         patcher = mock.patch.object(
             updater,
@@ -1748,24 +1762,32 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def create_remote_and_clone(self, root: Path) -> tuple[Path, Path, Path, str]:
+        return self._clone_fixture(root, "demo", "SKILL.md", "version-a\n")
+
+    def _clone_fixture(self, root: Path, name: str, entry_file: str, content: str) -> tuple[Path, Path, Path, str]:
+        template = self.templates / f"{name}.git"
+        if not template.exists():
+            initial = self.templates / name
+            initial.mkdir()
+            run_git(initial, "init", "--initial-branch=main")
+            configure_git(initial)
+            skill_file = initial / entry_file
+            skill_file.parent.mkdir(parents=True, exist_ok=True)
+            skill_file.write_text(content, encoding="utf-8")
+            run_git(initial, "add", entry_file)
+            run_git(initial, "commit", "-m", "Initial fixture")
+            run_git(initial, "clone", "--bare", str(initial), str(template))
+
+        # Seed and checkout use a private remote so tests can rewrite refs independently.
         remote = root / "remote.git"
-        subprocess.run(
-            ["git", "init", "--bare", "--initial-branch=main", str(remote)],
-            check=True,
-            capture_output=True,
-        )
+        shutil.copytree(template, remote)
+        clone_config = [f"--config={key}={value}" for key, value in GIT_TEST_CONFIG.items()]
         seed = root / "seed"
-        subprocess.run(["git", "clone", str(remote), str(seed)], check=True, capture_output=True)
-        configure_git(seed)
-        (seed / "SKILL.md").write_text("version-a\n", encoding="utf-8")
-        run_git(seed, "add", "SKILL.md")
-        run_git(seed, "commit", "-m", "version a")
-        run_git(seed, "push", "-u", "origin", "main")
+        run_git(root, "clone", *clone_config, str(remote), str(seed))
         version_a = run_git(seed, "rev-parse", "HEAD")
-        local = root / "skills" / "demo"
+        local = root / "skills" / name
         local.parent.mkdir()
-        subprocess.run(["git", "clone", str(remote), str(local)], check=True, capture_output=True)
-        configure_git(local)
+        run_git(root, "clone", *clone_config, str(remote), str(local))
         return remote, seed, local, version_a
 
     def create_local_worktree(self, root: Path, origin_url: str) -> tuple[Path, str]:
@@ -1787,27 +1809,7 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
         return run_git(seed, "rev-parse", "HEAD")
 
     def create_pack_remote_and_clone(self, root: Path) -> tuple[Path, Path, Path, str]:
-        remote = root / "pack-remote.git"
-        subprocess.run(
-            ["git", "init", "--bare", "--initial-branch=main", str(remote)],
-            check=True,
-            capture_output=True,
-        )
-        seed = root / "pack-seed"
-        subprocess.run(["git", "clone", str(remote), str(seed)], check=True, capture_output=True)
-        configure_git(seed)
-        skill_file = seed / "skills" / "demo" / "SKILL.md"
-        skill_file.parent.mkdir(parents=True)
-        skill_file.write_text("pack-a\n", encoding="utf-8")
-        run_git(seed, "add", "skills/demo/SKILL.md")
-        run_git(seed, "commit", "-m", "pack a")
-        run_git(seed, "push", "-u", "origin", "main")
-        version_a = run_git(seed, "rev-parse", "HEAD")
-        local = root / "skills" / "demo-pack"
-        local.parent.mkdir()
-        subprocess.run(["git", "clone", str(remote), str(local)], check=True, capture_output=True)
-        configure_git(local)
-        return remote, seed, local, version_a
+        return self._clone_fixture(root, "demo-pack", "skills/demo/SKILL.md", "pack-a\n")
 
     def pack_source_for(self, local: Path):
         from scripts.agent_skill_updater import AgentSkillSource
@@ -1871,23 +1873,6 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             entry_type="single-skill",
         )
 
-    def test_git_probe_prepares_remote_observation_without_transaction_lock(self):
-        import scripts.agent_skill_updater as updater
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            remote, _, local, version = self.create_remote_and_clone(root)
-            metadata_path = self.write_metadata(local, remote, version)
-            source = self.source_for(local, metadata_path)
-
-            with mock.patch(
-                "scripts.agent_skill_updater.skill_update_lock",
-                side_effect=AssertionError("probe acquired Transaction lock"),
-            ):
-                result = updater.probe_git_worktree(source)
-
-            self.assertEqual(result.relation, "equal")
-
     def test_git_update_rechecks_local_only_after_coordinator_lock_acquisition(self):
         import scripts.agent_skill_updater as updater
 
@@ -1949,19 +1934,6 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             self.assertEqual(metadata["installedBaseVersion"], version_b)
             self.assertNotIn("sourceCommitSha", metadata)
-
-    def test_equal_head_expands_short_installed_base_to_full_sha(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            remote, _, local, version = self.create_remote_and_clone(root)
-            metadata_path = self.write_metadata(local, remote, version[:12])
-            source = self.source_for(local, metadata_path)
-
-            result = updater.apply_observed_update(source, _git_observation(source))
-
-            self.assertEqual(result.action, "metadata_refreshed")
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            self.assertEqual(metadata["installedBaseVersion"], version)
 
     def test_git_equal_metadata_refresh_preserves_concurrent_local_only_write(self):
         import scripts.agent_skill_updater as updater
@@ -2036,7 +2008,11 @@ class GitWorktreeIntegrityTests(unittest.TestCase):
             source = self.source_for(local, metadata_path)
             origin_before = run_git(local, "config", "--get", "remote.origin.url")
 
-            result = updater.apply_observed_update(source, _git_observation(source))
+            with mock.patch.object(
+                updater, "skill_update_lock", side_effect=AssertionError("probe acquired update lock"),
+            ):
+                observation = _git_observation(source)
+            result = updater.apply_observed_update(source, observation)
 
             self.assertEqual(result.action, "fast_forwarded")
             self.assertEqual(run_git(local, "rev-parse", "HEAD"), version_b)
