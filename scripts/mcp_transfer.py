@@ -37,6 +37,9 @@ _RETRYABLE_CURL_CODES = {5, 6, 7, 18, 28, 35, 52, 55, 56}
 _RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 _ATTEMPTS = 4
 _PROGRESS_INTERVAL = 5
+_MIN_RANGE_SIZE = 1024 * 1024
+_MIN_PARALLEL_SIZE = 8 * _MIN_RANGE_SIZE
+_MAX_DOWNLOAD_CONNECTIONS = 64
 
 
 def download_assets(
@@ -45,11 +48,11 @@ def download_assets(
     concurrency: int,
     event: Callable[..., None],
 ) -> dict[str, Path]:
-    """Download only the supplied assets, each from its single selected URL."""
+    """Download one asset at a time, splitting larger assets into HTTP ranges."""
     if not assets:
         return {}
-    if type(concurrency) is not int or concurrency < 1:
-        raise TransferError("Download concurrency must be a positive integer.")
+    if type(concurrency) is not int or not 1 <= concurrency <= _MAX_DOWNLOAD_CONNECTIONS:
+        raise TransferError(f"Download concurrency must be between 1 and {_MAX_DOWNLOAD_CONNECTIONS}.")
     _validate_assets(assets)
     curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
     if not curl:
@@ -58,38 +61,15 @@ def download_assets(
     if _is_link(directory):
         raise TransferError(f"Download directory is a link: {directory}")
 
-    event_lock = threading.Lock()
     stop = threading.Event()
-
-    def publish(phase: str, **fields: object) -> None:
-        with event_lock:
-            event(phase, **fields)
-
-    def fetch(asset: Asset) -> Path:
+    result = {}
+    for asset in assets:
         try:
-            return _download(curl, asset, directory, publish, stop)
+            result[asset.name] = _download(curl, asset, directory, concurrency, event, stop)
         except (OSError, TransferError) as exc:
-            publish("download_failed", name=asset.name, error_message=str(exc))
+            event("download_failed", name=asset.name, error_message=str(exc))
             raise TransferError(f"{asset.name}: {exc}") from exc
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as workers:
-        tasks = {asset.name: workers.submit(fetch, asset) for asset in assets}
-        try:
-            result = {}
-            errors = []
-            for name, task in tasks.items():
-                try:
-                    result[name] = task.result()
-                except TransferError as exc:
-                    errors.append(str(exc))
-            if errors:
-                raise TransferError("\n".join(errors))
-            return result
-        except KeyboardInterrupt:
-            stop.set()
-            for task in tasks.values():
-                task.cancel()
-            raise
+    return result
 
 
 def _validate_assets(assets: Sequence[Asset]) -> None:
@@ -123,6 +103,7 @@ def _download(
     curl: str,
     asset: Asset,
     directory: Path,
+    concurrency: int,
     event: Callable[..., None],
     stop: threading.Event,
 ) -> Path:
@@ -136,27 +117,117 @@ def _download(
         event("download_verified", **fields, reused=True)
         return archive
 
-    # An interrupted transfer can only resume the partial created for this asset in this run.
     with partial.open("xb"):
         pass
-    event("download_started", **fields, bytes_total=asset.size)
+    size = None
+    if concurrency > 1 and (asset.size is None or asset.size >= _MIN_PARALLEL_SIZE):
+        size = _probe_ranges(curl, asset, directory, event, stop)
+    if size is not None and size >= _MIN_PARALLEL_SIZE:
+        segments = min(concurrency, size // _MIN_RANGE_SIZE)
+        event("download_started", **fields, bytes_total=size, connections=segments)
+        _download_ranges(curl, asset, partial, size, segments, event, stop)
+    else:
+        event("download_started", **fields, bytes_total=asset.size or size, connections=1)
+        _retry_transfer(asset, partial, event, stop, lambda: _transfer_attempt(
+            curl, asset, partial, event, stop
+        ))
+    _verify_asset(asset, partial)
+    partial.rename(archive)
+    event("download_verified", **fields, reused=False)
+    return archive
+
+
+def _retry_transfer(asset, partial, event, stop, transfer, *, range_probe=False):
     for attempt in range(1, _ATTEMPTS + 1):
-        code, http_code, output = _transfer_attempt(curl, asset, partial, event, stop)
-        if code == 0:
-            break
+        code, http_code, content_range, output = transfer()
+        if code == 0 or (range_probe and code == 63 and http_code == 200):
+            return http_code, content_range
         retryable = code in _RETRYABLE_CURL_CODES or (
             code == 22 and http_code in _RETRYABLE_HTTP_CODES
         )
         diagnostic = f"curl exit {code}, HTTP {http_code:03d}: {output or 'no diagnostic'}"
         if not retryable or attempt == _ATTEMPTS:
             raise TransferError(f"Download failed after {attempt} attempt(s). {diagnostic}")
-        event("download_retry", **fields, attempt=attempt + 1, error_message=diagnostic)
+        event("download_retry", name=asset.name, path=str(partial),
+              attempt=attempt + 1, error_message=diagnostic)
         if stop.wait(2 ** (attempt - 1)):
             raise TransferError("Download cancelled.")
-    _verify_asset(asset, partial)
-    partial.rename(archive)
-    event("download_verified", **fields, reused=False)
-    return archive
+
+
+def _probe_ranges(curl, asset, directory, event, stop):
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".mcp-range-probe-") as workspace:
+        probe = Path(workspace) / "probe"
+        probe.touch()
+        status, header = _retry_transfer(
+            asset, probe, event, stop, lambda: _transfer_attempt(
+                curl, asset, probe, event, stop, byte_range=(0, 0)
+            ), range_probe=True,
+        )
+        if status == 200:
+            event("download_range_unavailable", name=asset.name, path=str(directory / asset.filename))
+            return None
+        match = re.fullmatch(r"bytes 0-0/([1-9][0-9]*)", header)
+        if status != 206 or not match or probe.stat().st_size != 1:
+            raise TransferError(f"Invalid HTTP range probe: HTTP {status}, Content-Range {header!r}")
+        size = int(match[1])
+        if asset.size is not None and asset.size != size:
+            raise TransferError(f"Range size does not match the published size of {asset.filename}.")
+        return size
+
+
+def _download_ranges(curl, asset, partial, size, segments, event, stop):
+    with tempfile.TemporaryDirectory(dir=partial.parent, prefix=".mcp-ranges-") as workspace:
+        parts = [Path(workspace) / f"{index:02d}.part" for index in range(segments)]
+        for part in parts:
+            part.touch()
+
+        def pull(index):
+            start = index * size // segments
+            end = (index + 1) * size // segments - 1
+            part = parts[index]
+            status, header = _retry_transfer(
+                asset, part, publish, stop, lambda: _transfer_attempt(
+                    curl, asset, part, publish, stop, byte_range=(start, end)
+                ),
+            )
+            if (status != 206 or header != f"bytes {start}-{end}/{size}"
+                    or part.stat().st_size != end - start + 1):
+                raise TransferError(f"Invalid HTTP range {start}-{end}: HTTP {status}, Content-Range {header!r}")
+
+        event_lock = threading.Lock()
+
+        def publish(phase, **fields):
+            with event_lock:
+                event(phase, **fields)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=segments) as workers:
+            pending = {workers.submit(pull, index) for index in range(segments)}
+            previous_time, previous_size = time.monotonic(), 0
+            try:
+                while pending:
+                    completed, pending = concurrent.futures.wait(
+                        pending, timeout=_PROGRESS_INTERVAL,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for task in completed:
+                        task.result()
+                    now = time.monotonic()
+                    if not pending or now - previous_time >= _PROGRESS_INTERVAL:
+                        downloaded = sum(part.stat().st_size for part in parts)
+                        publish("download_progress", name=asset.name, path=str(partial),
+                                bytes_downloaded=downloaded, bytes_total=size,
+                                bytes_per_second=round(max(0, downloaded - previous_size) / (now - previous_time)))
+                        previous_size, previous_time = downloaded, now
+            except BaseException:
+                stop.set()
+                for task in pending:
+                    task.cancel()
+                raise
+
+        with partial.open("wb") as output:
+            for part in parts:
+                with part.open("rb") as source:
+                    shutil.copyfileobj(source, output, length=_MIN_RANGE_SIZE)
 
 
 def _transfer_attempt(
@@ -165,17 +236,22 @@ def _transfer_attempt(
     partial: Path,
     event: Callable[..., None],
     stop: threading.Event,
-) -> tuple[int, int, str]:
+    *,
+    byte_range: tuple[int, int] | None = None,
+) -> tuple[int, int, str, str]:
     if stop.is_set():
         raise TransferError("Download cancelled.")
     args = [
         curl, "--disable", "--silent", "--show-error", "--fail", "--location",
         "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https",
         "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "60",
-        "--write-out", "%{response_code}", "--output", str(partial),
+        "--write-out", "%{response_code}\\n%header{content-range}", "--output", str(partial),
     ]
     previous_size = partial.stat().st_size
-    if previous_size:
+    if byte_range:
+        start, end = byte_range
+        args.extend(["--range", f"{start}-{end}", "--max-filesize", str(end - start + 1)])
+    elif previous_size:
         args.extend(["--continue-at", str(previous_size)])
     args.extend(["--", asset.url])
     with tempfile.TemporaryFile() as diagnostics:
@@ -189,6 +265,8 @@ def _transfer_attempt(
                     except subprocess.TimeoutExpired:
                         if stop.is_set():
                             raise TransferError("Download cancelled.")
+                        if byte_range:
+                            continue
                         size = partial.stat().st_size
                         now = time.monotonic()
                         event(
@@ -201,14 +279,15 @@ def _transfer_attempt(
                         )
                         previous_size, previous_time = size, now
                 assert process.stdout is not None
-                status = process.stdout.read()
+                status, _, content_range = process.stdout.read().decode("ascii", errors="replace").partition("\n")
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait()
         diagnostics.seek(0)
         detail = diagnostics.read(4096).decode("utf-8", errors="replace").strip()
-    return code, int(status) if status.isdigit() else 0, detail
+    status = status.strip()
+    return code, int(status) if status.isdigit() else 0, content_range.strip(), detail
 
 
 def _verify_asset(asset: Asset, path: Path) -> None:

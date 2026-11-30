@@ -39,6 +39,8 @@ For Git Skills, retry transient connection failures and inconclusive read-only r
 
 Before repeating an update, use its structured result and installed state to confirm it failed before mutation or rolled back completely. Report committed results as applied. If a journal remains, report its path and stop, preserving the journal and metadata for recovery. If retries are exhausted, report the attempt count and last error.
 
+For software metadata and assets, retry transient failures on the same source up to three times. For GitHub release metadata, honor rate-limit cooldowns and report when the requested wait exceeds the remaining five-minute budget.
+
 ## Rule Priority
 
 `SKILL.md` → `rules/` → `workflows/` → `references/` → `README.md`.

@@ -50,9 +50,9 @@ def read_registry(path):
             or data["version"] != 1 or not isinstance(data.get("entries"), dict)):
         raise MaintenanceError(f"Invalid version 1 registry: {path}")
     entries = data["entries"]
-    jobs = data.get("download", {}).get("concurrency", 4)
-    if type(jobs) is not int or not 1 <= jobs <= 16:
-        raise MaintenanceError("download.concurrency must be an integer between 1 and 16")
+    jobs = data.get("download", {}).get("concurrency", 64)
+    if type(jobs) is not int or not 1 <= jobs <= 64:
+        raise MaintenanceError("download.concurrency must be an integer between 1 and 64")
     for name, entry in entries.items():
         if (name not in PRODUCTS or entry.get("kind") != ("mcp" if name in {"rea", "codegraph"} else "dependency")
                 or entry["source"]["type"] != PRODUCTS[name]):

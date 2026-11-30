@@ -19,7 +19,7 @@
 - Git。
 - 能访问待安装或更新的 GitHub 仓库。
 - 安装或更新 OpenSpec 生成型 Skill，以及维护 npm 软件时需要 Node.js 和 npm。
-- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包下载使用系统的 `curl`。
+- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包下载需要 `curl` 7.84 或更新版本。安装包逐个下载，支持 HTTP Range 的大包最多 64 路并发。
 
 运行时代码只使用 Python 标准库，不需要执行 `pip install`。
 

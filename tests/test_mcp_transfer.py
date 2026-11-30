@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 import stat
 import tempfile
@@ -29,27 +30,85 @@ class TransferTests(unittest.TestCase):
             "sha256", hashlib.sha256(data).hexdigest(), len(data),
         )
 
-    def test_downloads_run_concurrently_and_publish_verified_bytes(self):
-        contents = {"jdk": b"jdk-data", "ghidra": b"ghidra-data"}
-        ready = threading.Barrier(2, timeout=3)
+    def test_large_packages_use_32_or_64_ranges_one_package_at_a_time(self):
+        for concurrency in (32, 64):
+            with self.subTest(concurrency=concurrency):
+                directory = self.root / str(concurrency)
+                assets = [self.asset("ghidra", bytes(range(64))),
+                          replace(self.asset("jdk", bytes(range(64))), size=None)]
+                ready = threading.Barrier(concurrency, timeout=5)
+                completed = {asset.name: [] for asset in assets}
 
-        def fetch(curl, asset, partial, event, stop):
-            ready.wait()
-            partial.write_bytes(contents[asset.name])
-            return 0, 200, ""
+                def fetch(curl, asset, partial, event, stop, *, byte_range):
+                    start, end = byte_range
+                    if partial.name == "probe" and asset.name == "jdk":
+                        self.assertEqual(len(completed["ghidra"]), concurrency)
+                    if partial.name != "probe":
+                        ready.wait()
+                        completed[asset.name].append(byte_range)
+                    partial.write_bytes(bytes(range(start, end + 1)))
+                    return 0, 206, f"bytes {start}-{end}/64", ""
 
-        with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch):
-            files = transfer.download_assets(
-                [self.asset(name, data) for name, data in contents.items()],
-                self.root, 2, self.event,
+                with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch), mock.patch.multiple(
+                    transfer, _MIN_RANGE_SIZE=1, _MIN_PARALLEL_SIZE=8,
+                ):
+                    files = transfer.download_assets(assets, directory, concurrency, self.event)
+
+                self.assertEqual(set(files), {"ghidra", "jdk"})
+                for name, path in files.items():
+                    self.assertEqual(len(completed[name]), concurrency)
+                    self.assertEqual(path.read_bytes(), bytes(range(64)))
+
+    def test_windows_curl_writeout_preserves_http_status_and_range(self):
+        asset = self.asset("jdk", b"data")
+        partial = self.root / "part"
+        partial.touch()
+        process = mock.MagicMock()
+        process.__enter__.return_value = process
+        process.wait.return_value = 0
+        process.poll.return_value = 0
+        process.stdout.read.return_value = b"206\r\nbytes 0-0/4"
+        with mock.patch.object(transfer.subprocess, "Popen", return_value=process):
+            result = transfer._transfer_attempt(
+                "curl", asset, partial, self.event, threading.Event(), byte_range=(0, 0),
             )
+        self.assertEqual(result, (0, 206, "bytes 0-0/4", ""))
 
-        self.assertEqual({name: path.read_bytes() for name, path in files.items()}, contents)
-        self.assertEqual([path.name for path in sorted(self.root.iterdir())], ["ghidra.zip", "jdk.zip"])
-        self.assertEqual(
-            {fields["name"] for phase, fields in self.events if phase == "download_verified"},
-            {"jdk", "ghidra"},
-        )
+    def test_range_ignored_uses_one_stream_from_same_url(self):
+        asset = self.asset("jdk", b"data")
+        requests = []
+
+        def fetch(curl, item, partial, event, stop, *, byte_range=None):
+            requests.append((item.url, byte_range))
+            if byte_range:
+                return 63, 200, "", "maximum filesize exceeded"
+            partial.write_bytes(b"data")
+            return 0, 200, "", ""
+
+        with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch), mock.patch.object(
+            transfer, "_MIN_PARALLEL_SIZE", 1,
+        ):
+            files = transfer.download_assets([asset], self.root, 64, self.event)
+
+        self.assertEqual(requests, [(asset.url, (0, 0)), (asset.url, None)])
+        self.assertEqual(files["jdk"].read_bytes(), b"data")
+        self.assertIn("download_range_unavailable", [phase for phase, _ in self.events])
+
+    def test_wrong_content_range_stops_before_publishing(self):
+        asset = self.asset("jdk", b"abcdefgh")
+
+        def fetch(curl, item, partial, event, stop, *, byte_range):
+            start, end = byte_range
+            partial.write_bytes(b"a" * (end - start + 1))
+            header = "bytes 0-0/8" if partial.name == "probe" else f"bytes {start}-{end}/9"
+            return 0, 206, header, ""
+
+        with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch), mock.patch.multiple(
+            transfer, _MIN_RANGE_SIZE=1, _MIN_PARALLEL_SIZE=1,
+        ), self.assertRaisesRegex(transfer.TransferError, "Invalid HTTP range"):
+            transfer.download_assets([asset], self.root, 4, self.event)
+
+        self.assertFalse((self.root / asset.filename).exists())
 
     def test_transient_failure_keeps_partial_for_retry_of_same_asset(self):
         asset = self.asset("jdk", b"headtail")
@@ -59,11 +118,11 @@ class TransferTests(unittest.TestCase):
             calls.append(item)
             if len(calls) == 1:
                 partial.write_bytes(b"head")
-                return 18, 200, "partial transfer"
+                return 18, 200, "", "partial transfer"
             self.assertEqual(partial.read_bytes(), b"head")
             with partial.open("ab") as payload:
                 payload.write(b"tail")
-            return 0, 206, ""
+            return 0, 206, "", ""
 
         with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch):
             files = transfer.download_assets([asset], self.root, 1, self.event)
@@ -77,7 +136,7 @@ class TransferTests(unittest.TestCase):
 
         def fetch(curl, item, partial, event, stop):
             partial.write_bytes(b"corrupt")
-            return 0, 200, ""
+            return 0, 200, "", ""
 
         with mock.patch.object(transfer, "_transfer_attempt", side_effect=fetch) as process:
             with self.assertRaisesRegex(transfer.TransferError, "SHA256 mismatch"):
@@ -89,7 +148,7 @@ class TransferTests(unittest.TestCase):
 
     def test_definitive_http_failure_does_not_retry(self):
         asset = self.asset("jdk", b"data")
-        with mock.patch.object(transfer, "_transfer_attempt", return_value=(22, 403, "")) as attempt:
+        with mock.patch.object(transfer, "_transfer_attempt", return_value=(22, 403, "", "")) as attempt:
             with self.assertRaisesRegex(transfer.TransferError, "HTTP 403"):
                 transfer.download_assets([asset], self.root, 1, self.event)
         attempt.assert_called_once()

@@ -1,10 +1,13 @@
 """Release identity and compatibility tests for MCP maintenance sources."""
 
+import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
+from scripts import mcp_sources as sources
 
 from scripts.mcp_sources import Release, SourceError, node_engine_accepts, resolve_release, version_key
 
@@ -14,6 +17,48 @@ def entry(source_type, version_mode, **source):
 
 
 class McpSourcesTests(unittest.TestCase):
+    def test_github_limit_retries_same_request_after_server_cooldown(self):
+        url = "https://api.github.com/repos/example/pkg/releases/latest"
+        denied = HTTPError(url, 403, "rate limited", {"X-RateLimit-Remaining": "0",
+                                                    "X-RateLimit-Reset": "1020"}, io.BytesIO())
+        response = MagicMock()
+        response.geturl.return_value = url
+        response.read.return_value = b"{}"
+        response.__enter__.return_value = response
+        with patch.object(sources, "urlopen", side_effect=[denied, response]) as requests, patch.object(
+            sources.time, "time", return_value=1000,
+        ), patch.object(sources.time, "sleep") as pause:
+            self.assertEqual(sources._read_text(url), "{}")
+        self.assertEqual(requests.call_count, 2)
+        self.assertIs(requests.call_args_list[0].args[0], requests.call_args_list[1].args[0])
+        pause.assert_called_once_with(21)
+
+    def test_github_secondary_limit_uses_retry_after_and_stops_after_four_attempts(self):
+        url = "https://api.github.com/repos/example/pkg/releases/latest"
+        replies = [HTTPError(url, 403, "secondary rate limit", {"Retry-After": "7"}, io.BytesIO())
+                   for _ in range(4)]
+        with patch.object(sources, "urlopen", side_effect=replies) as requests, patch.object(
+            sources.time, "sleep",
+        ) as pause, self.assertRaisesRegex(SourceError, "after 4 attempt"):
+            sources._read_text(url)
+        self.assertEqual(requests.call_count, 4)
+        self.assertEqual([call.args[0] for call in pause.call_args_list], [7, 7, 7])
+
+    def test_definitive_denial_and_over_budget_rate_limit_do_not_spin(self):
+        url = "https://api.github.com/repos/example/pkg/releases/latest"
+        for code, headers, body, error in [
+            (403, {}, b"access denied", "after 1 attempt"),
+            (429, {"Retry-After": "1800"}, b"rate limit", "above the remaining retry budget"),
+        ]:
+            with self.subTest(code=code):
+                reply = HTTPError(url, code, "request refused", headers, io.BytesIO(body))
+                with patch.object(sources, "urlopen", side_effect=reply) as request, patch.object(
+                    sources.time, "sleep",
+                ) as pause, self.assertRaisesRegex(SourceError, error):
+                    sources._read_text(url)
+                request.assert_called_once()
+                pause.assert_not_called()
+
     def test_node_range_rejects_an_unparsed_alternative(self):
         engine = "^22.23.4 || ^24.22.1 || >=26.12.1"
         self.assertTrue(node_engine_accepts("v22.23.5", engine))

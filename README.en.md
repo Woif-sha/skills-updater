@@ -19,7 +19,7 @@ Maintain Skills under `~/.agents/skills` and installed MCP software from a local
 - Git.
 - Network access to the GitHub repositories being installed or updated.
 - Node.js and npm for OpenSpec-generated Skills and npm software maintenance.
-- MCP software maintenance requires Python 3.11 or later. Downloads of managed archives use the system `curl`.
+- MCP software maintenance requires Python 3.11 or later. Managed archives use `curl` 7.84 or later. Downloads complete one package at a time, with up to 64 range requests per large package.
 
 The runtime uses only the Python standard library; no `pip install` step is required.
 
@@ -32,7 +32,7 @@ This example selects an existing npm-global CodeGraph registration. Replace the 
 ```json
 {
   "version": 1,
-  "download": { "concurrency": 4 },
+  "download": { "concurrency": 64 },
   "entries": {
     "codegraph": {
       "kind": "mcp",

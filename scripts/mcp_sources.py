@@ -2,17 +2,26 @@
 from __future__ import annotations
 
 import json
+import math
+import ssl
+import time
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Mapping
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 _METADATA_LIMIT = 8 * 1024 * 1024
+_METADATA_ATTEMPTS = 4
+_METADATA_RETRY_BUDGET = 300
 _VERSION = re.compile(r"v?(\d+(?:\.\d+){0,3})(?:\+(\d+))?")
 
 
@@ -126,14 +135,73 @@ def _https(url: str) -> str:
     return url
 
 
+def _retry_after(value: str | None) -> float:
+    if not value:
+        return 0
+    if value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, date.replace(tzinfo=date.tzinfo or timezone.utc).timestamp() - time.time())
+
+
+def _metadata_delay(error: Exception, url: str, attempt: int) -> float | None:
+    delay = 2 ** (attempt - 1)
+    if isinstance(error, HTTPError):
+        headers = error.headers or {}
+        retry_after = _retry_after(headers.get("Retry-After"))
+        github = urlsplit(url).hostname == "api.github.com"
+        if github and error.code in {403, 429}:
+            remaining = headers.get("X-RateLimit-Remaining")
+            reset = headers.get("X-RateLimit-Reset", "")
+            if remaining == "0" and reset.isdecimal():
+                return max(delay, retry_after, math.ceil(int(reset) - time.time()) + 1)
+            if retry_after:
+                return max(delay, retry_after)
+            body = error.read(4096).lower()
+            if error.code == 429 or remaining == "0" or b"rate limit" in body:
+                return 60 * delay
+        if error.code in {408, 429, 500, 502, 503, 504}:
+            return max(delay, retry_after)
+        return None
+    if isinstance(error, URLError):
+        error = error.reason
+    if isinstance(error, OSError) and not isinstance(error, ssl.SSLCertVerificationError):
+        return delay
+    if isinstance(error, IncompleteRead):
+        return delay
+    return None
+
+
 def _read_text(url: str) -> str:
     request = Request(_https(url), headers={"User-Agent": "skills-updater", "Accept": "*/*"})
-    with urlopen(request, timeout=20) as response:
-        _https(response.geturl())
-        data = response.read(_METADATA_LIMIT + 1)
-    if len(data) > _METADATA_LIMIT:
-        raise SourceError(f"Release metadata exceeds {_METADATA_LIMIT} bytes: {url}")
-    return data.decode("utf-8")
+    waited = 0
+    for attempt in range(1, _METADATA_ATTEMPTS + 1):
+        try:
+            with urlopen(request, timeout=20) as response:
+                _https(response.geturl())
+                data = response.read(_METADATA_LIMIT + 1)
+        except (OSError, IncompleteRead) as error:
+            try:
+                delay = _metadata_delay(error, url, attempt)
+            finally:
+                if isinstance(error, HTTPError):
+                    error.close()
+            if delay is None or attempt == _METADATA_ATTEMPTS:
+                raise SourceError(f"Metadata request failed after {attempt} attempt(s): {error}") from error
+            if waited + delay > _METADATA_RETRY_BUDGET:
+                raise SourceError(
+                    f"Metadata request stopped after {attempt} attempt(s): "
+                    f"server cooldown is {math.ceil(delay)} seconds, above the remaining retry budget. {error}"
+                ) from error
+            time.sleep(delay)
+            waited += delay
+            continue
+        if len(data) > _METADATA_LIMIT:
+            raise SourceError(f"Release metadata exceeds {_METADATA_LIMIT} bytes: {url}")
+        return data.decode("utf-8")
 
 
 def _read_json(url: str):
