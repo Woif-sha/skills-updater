@@ -1,6 +1,12 @@
 # Sync Registry
 
-Use this route after manual Skill folder or metadata changes.
+For first-time setup after cloning the official checkout into `~/.agents/skills/skills-updater`, run:
+
+```powershell
+python scripts/sync_skills_registry.py --init-self --json
+```
+
+This records the current commit of the clean checkout at its local origin upstream and refreshes the registry. Existing source metadata is preserved. For other manual Skill folder or metadata changes, use the regular sync:
 
 ```powershell
 python scripts/sync_skills_registry.py --json

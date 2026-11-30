@@ -76,7 +76,7 @@
       "route": "Follow workflows/sync-registry.md",
       "required_reads": [],
       "workflow": "workflows/sync-registry.md",
-      "trigger_examples": ["同步 .skills-list.json", "我手动增删了 skill", "sync the skills registry"]
+      "trigger_examples": ["初始化 Skill 管理", "同步 .skills-list.json", "我手动增删了 skill", "sync the skills registry"]
     },
     {
       "id": "mark-local-only",

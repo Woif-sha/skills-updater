@@ -1,12 +1,76 @@
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 
 class SkillsRegistryTests(unittest.TestCase):
+    def _updater_checkout(self, root):
+        from scripts.sync_skills_registry import UPDATER_REPOSITORY
+
+        checkout = root / "skills-updater"
+        checkout.mkdir()
+
+        def git(*arguments):
+            return subprocess.run(
+                ["git", "-C", str(checkout), *arguments], check=True, capture_output=True,
+                text=True, timeout=5,
+            ).stdout.strip()
+
+        git("init", "-b", "main")
+        (checkout / "SKILL.md").write_text("---\nname: skills-updater\n---\n", encoding="utf-8")
+        (checkout / ".gitignore").write_text(".openskills.json\n", encoding="utf-8")
+        git("add", "SKILL.md", ".gitignore")
+        git("-c", "user.name=Updater Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-m", "Install updater")
+        head = git("rev-parse", "HEAD")
+        git("remote", "add", "origin", UPDATER_REPOSITORY + ".git")
+        git("update-ref", "refs/remotes/origin/main", head)
+        git("branch", "--set-upstream-to=origin/main")
+        return checkout, head
+
+    def test_init_self_records_checkout_and_refreshes_registry(self):
+        from scripts import sync_skills_registry as command
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout, head = self._updater_checkout(root)
+            script = str(checkout / "scripts" / "sync_skills_registry.py")
+            with mock.patch.object(command, "__file__", script), mock.patch.object(
+                command, "get_agent_skills_dir", return_value=root,
+            ), mock.patch.object(sys, "argv", [script, "--init-self", "--json"]), redirect_stdout(io.StringIO()) as output:
+                command.main()
+
+            metadata = json.loads((checkout / ".openskills.json").read_text(encoding="utf-8"))
+            entry = json.loads(output.getvalue())["entries"]["skills-updater"]
+            self.assertEqual(metadata["installedBaseVersion"], head)
+            self.assertEqual(metadata["repoUrl"], command.UPDATER_REPOSITORY)
+            self.assertEqual(entry["installedBaseVersion"], head)
+            self.assertEqual(entry["updateMode"], "git-worktree")
+            self.assertTrue((root / ".skills-list.json").is_file())
+
+    def test_init_self_preserves_existing_metadata_and_refuses_dirty_checkout(self):
+        from scripts import sync_skills_registry as command
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout, _ = self._updater_checkout(root)
+            metadata = checkout / ".openskills.json"
+            (checkout / "SKILL.md").write_text("---\nname: skills-updater\n---\nLocal change\n", encoding="utf-8")
+            with mock.patch.object(command, "__file__", str(checkout / "scripts" / "sync_skills_registry.py")):
+                with self.assertRaisesRegex(command.AgentSkillUpdaterError, "clean checkout"):
+                    command.initialize_self(root)
+                self.assertFalse(metadata.exists())
+                existing = b'{"source":"skills-updater","sourceType":"local","updatePolicy":"local-only"}\n'
+                metadata.write_bytes(existing)
+                command.initialize_self(root)
+                self.assertEqual(metadata.read_bytes(), existing)
+
     @unittest.skipUnless(sys.version_info >= (3, 11), "REA inventory uses the MCP runtime")
     def test_rea_bundle_records_owner_and_detects_drift_without_git(self):
         from scripts.check_updates import _entry_to_skill_info

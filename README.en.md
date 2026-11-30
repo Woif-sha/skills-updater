@@ -1,29 +1,114 @@
-# Skills Updater
+# Agent Skills Manager
 
-Maintain Skills under `~/.agents/skills` and installed MCP software from a local list.
+Keep one copy of your Skills in `~/.agents/skills` and share it across AI assistants. Install, edit, or update a Skill in one place, and every connected assistant reads the same files. Check for updates before applying them, and keep self-authored Skills local if you prefer.
 
 [中文](README.md)
 
-## Features
+## Installation
 
-- Install a single Skill, a Skill Pack, or an OpenSpec-generated Skill from GitHub.
-- Check every installed Skill or one named Skill for updates.
-- Distinguish ordinary folders from Skills whose root is itself a Git worktree.
-- Preserve local changes through a three-way merge or a transactional Git fast-forward.
-- Permanently disable remote probing for self-authored Skills with `updatePolicy: "local-only"`.
-- Keep automation output machine-readable with structured JSON.
+You need Git, Python 3.10 or later, and access to GitHub. For a fresh installation on Windows, run these commands in PowerShell:
 
-## Requirements
+```powershell
+$skillDir = Join-Path $HOME ".agents\skills\skills-updater"
+New-Item -ItemType Directory -Force (Split-Path $skillDir) | Out-Null
+git clone https://github.com/Woif-sha/skills-updater.git $skillDir
+if ($LASTEXITCODE -ne 0) { throw "Clone failed" }
+python "$skillDir\scripts\sync_skills_registry.py" --init-self
+```
 
-- Python 3.10 or newer.
-- Git.
-- Network access to the GitHub repositories being installed or updated.
-- Node.js and npm for OpenSpec-generated Skills and npm software maintenance.
-- MCP software maintenance requires Python 3.11 or later. Managed archives use `curl` 7.84 or later by default. Up to four packages download concurrently, with up to 64 range requests per large package in curl mode.
+Run initialization once after cloning. It records the checkout's source and commit and generates the local Skill registry. For a registered installation, you can rerun the command to refresh the registry. It preserves the existing source metadata and update baseline.
 
-The runtime uses only the Python standard library; no `pip install` step is required.
+## Your first update check
 
-## Configure MCP Software
+In an assistant that has loaded this Skill, ask “Check my installed Skills for updates.” You can also run:
+
+```powershell
+$updater = Join-Path $HOME ".agents\skills\skills-updater\scripts"
+python "$updater\check_updates.py"
+```
+
+Review the result, then ask “Update my installed Skills” or run `python "$updater\update_agent_skills.py"`. Invoking `skills-updater` on its own checks and applies available updates.
+
+## Connecting assistants
+
+An assistant can read the shared directory directly or use directory links from its own Skill directory. The manager installs and updates files in `~/.agents/skills`. The following setups have been verified on Windows.
+
+| Assistant | How it reads shared Skills | Verified optional MCPs |
+| --- | --- | --- |
+| Codex | Reads `~/.agents/skills` directly | REA, CodeGraph |
+| WorkBuddy | Uses Windows directory junctions from its own Skill directory | REA |
+
+Two MCP services have been verified. For example, add an entry for this manager to WorkBuddy after installation:
+
+```powershell
+$workbuddySkills = Join-Path $HOME ".workbuddy\skills"
+New-Item -ItemType Directory -Force $workbuddySkills | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $workbuddySkills "skills-updater") `
+  -Target (Join-Path $HOME ".agents\skills\skills-updater")
+```
+
+If a directory with that name already exists, check it for local edits before linking it.
+
+## The two local lists
+
+| File | Purpose | How it is maintained |
+| --- | --- | --- |
+| `.skills-list.json` | Lists installed Skills, sources, versions, and check results | Generated during initialization or update checks. Run `sync_skills_registry.py` after manually adding or removing directories. |
+| `.mcp-list.json` | Selects the installed services, client configurations, installation paths, and version policies for optional MCP maintenance | Supply this file for your machine when enabling MCP maintenance. |
+
+## Install From GitHub
+
+```powershell
+# The repository root is one Skill
+python "$updater\install_agent_skill.py" `
+  --repo owner/repo --path . --name my-skill --json
+
+# The Skill is in a repository subdirectory
+python "$updater\install_agent_skill.py" `
+  --repo owner/repo --path skills/my-skill --name my-skill --json
+
+# The root repository is a Skill Pack containing skills/
+python "$updater\install_agent_skill.py" `
+  --repo owner/repo --type skill-pack --path . --json
+
+# Generate one OpenSpec workflow Skill
+python "$updater\install_agent_skill.py" `
+  --repo Fission-AI/OpenSpec --source-type git-generated `
+  --workflow-id explore --json
+```
+
+OpenSpec-generated Skills require Node.js and npm. The installer verifies the GitHub source and destination path. Choose a destination directory that does not exist.
+
+## Self-Authored Skills: Disable Remote Updates
+
+Declare the policy in the Skill root `.openskills.json`:
+
+```json
+{
+  "source": "my-skill",
+  "sourceType": "local",
+  "updatePolicy": "local-only"
+}
+```
+
+Existing Git provenance may remain; add only this field:
+
+```json
+{
+  "updatePolicy": "local-only"
+}
+```
+
+Keep the existing fields in the real file instead of replacing the whole file with the one-field example. The policy is reread inside the lock and before network, backup, and mutation boundaries:
+
+- checks return `status: "local_only"`;
+- updates return `action: "skipped_local"` and `applied: false`;
+- `remote_version` remains `null`;
+- no branch resolution, fetch, staging, backup, or update is attempted.
+
+## Optional MCP maintenance
+
+MCP maintenance requires Python 3.11 or later and npm. Downloads of standalone packages through curl require curl 7.84 or later.
 
 Place `.mcp-list.json` under `~/.agents/skills/` beside `.skills-list.json`. Record existing client registrations, software sources, installation locations and version policies. The CLI reads installed versions from the actual launchers and files.
 
@@ -57,126 +142,9 @@ This example selects an existing npm-global CodeGraph registration. Replace the 
 
 On Windows, set `download.idm` to route managed archives through an existing IDM installation. Supply absolute `executable` and `cache` paths, for example `"idm": {"executable": "D:/Internet Download Manager/IDMan.exe", "cache": "E:/Cache"}` inside `download`. The cache must already exist. The updater uses its own subdirectory for each run and removes each verified archive after staging it for installation. IDM manages the download connections and its internal temporary files using its own settings.
 
-Full checks and updates use `maintain_all.py check|update --json` to run the Git Skill batch and MCP software maintenance together. The CLI summarizes progress every 15 seconds. Checks inspect installed versions and release metadata. Updates download in parallel, verify the assets and apply changes in dependency order. Standard error announces the temporary progress log and phase changes. The updater removes the progress log when the operation exits. The final JSON reports verification, the transaction journal and cleanup.
+Full checks and updates use `maintain_all.py check|update --json` to run the Git Skill batch and MCP software maintenance together. The CLI summarizes progress every 15 seconds. Routine maintenance covers registered MCP servers. Select REA dependencies with `--entry` when they need maintenance. Standard error announces the temporary progress log and phase changes. The updater removes the progress log when the operation exits. The final JSON reports verification, the transaction journal and cleanup.
 
 Cleanup uses recorded ownership, exact paths and replacement verification. The latest rollback group is retained. If an old path is occupied or recycling is restricted, the next update checks it again. See the [software maintenance workflow](workflows/maintain-mcp.md).
-
-## Install Skills Updater
-
-The recommended layout is a clone under the canonical Skill directory with explicit metadata for the root Git worktree. The following PowerShell commands are for a new installation:
-
-```powershell
-$skillDir = Join-Path $HOME ".agents\skills\skills-updater"
-New-Item -ItemType Directory -Force (Split-Path $skillDir) | Out-Null
-git clone https://github.com/Woif-sha/skills-updater.git $skillDir
-Set-Location $skillDir
-
-$sha = git rev-parse HEAD
-@'
-import json
-import sys
-from pathlib import Path
-
-metadata = {
-    "source": "Woif-sha/skills-updater",
-    "sourceType": "git",
-    "repoUrl": "https://github.com/Woif-sha/skills-updater",
-    "subpath": ".",
-    "installedBaseVersion": sys.argv[1],
-}
-Path(".openskills.json").write_text(
-    json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-    encoding="utf-8",
-)
-'@ | python - $sha
-
-python scripts/sync_skills_registry.py --json
-```
-
-`.openskills.json` is local control data and is ignored by Git. Do not clone again over an existing installation. Enter the existing directory, verify its metadata and Git upstream, and sync the registry instead.
-
-## Quick Start
-
-The commands can be called from any directory:
-
-```powershell
-$updater = Join-Path $HOME ".agents\skills\skills-updater\scripts"
-
-# Rebuild the local registry
-python "$updater\sync_skills_registry.py" --json
-
-# Check every Skill or one named Skill
-python "$updater\maintain_all.py" check --json
-python "$updater\check_updates.py" --skill zotero-paper-updater --json
-
-# Run the update probe without applying changes
-python "$updater\update_agent_skills.py" --check-only --json
-
-# Update every Skill or one named Skill
-python "$updater\maintain_all.py" update --json
-python "$updater\update_agent_skills.py" --skill zotero-paper-updater --json
-
-# Check registered software or update REA and its dependencies
-python "$updater\maintain_mcp.py" check --json
-python "$updater\maintain_mcp.py" update --entry rea --json
-
-# Inventory Intervention Records (read-only by default)
-python "$updater\manage_interventions.py" --json
-```
-
-The Skill check and update commands accept `--lang zh` or `--lang en` for human-readable output. Use `--json` for automation.
-
-The Skill commands use `~/.agents/skills` as the canonical installation source. Regenerate `.skills-list.json` with the sync command after changing a Skill directory or `.openskills.json`.
-
-### Install From GitHub
-
-```powershell
-# The repository root is one Skill
-python "$updater\install_agent_skill.py" `
-  --repo owner/repo --path . --name my-skill --json
-
-# The Skill is in a repository subdirectory
-python "$updater\install_agent_skill.py" `
-  --repo owner/repo --path skills/my-skill --name my-skill --json
-
-# The root repository is a Skill Pack containing skills/
-python "$updater\install_agent_skill.py" `
-  --repo owner/repo --type skill-pack --path . --json
-
-# Generate one OpenSpec workflow Skill
-python "$updater\install_agent_skill.py" `
-  --repo Fission-AI/OpenSpec --source-type git-generated `
-  --workflow-id explore --json
-```
-
-An existing destination, a non-GitHub source, an escaping path, or an incomplete source contract fails explicitly. The installer never overwrites the destination or guesses an alternative source.
-
-## Self-Authored Skills: Disable Remote Updates
-
-Declare the policy in the Skill root `.openskills.json`:
-
-```json
-{
-  "source": "my-skill",
-  "sourceType": "local",
-  "updatePolicy": "local-only"
-}
-```
-
-Existing Git provenance may remain; add only this field:
-
-```json
-{
-  "updatePolicy": "local-only"
-}
-```
-
-Keep the existing fields in the real file instead of replacing the whole file with the one-field example. The policy is reread inside the lock and before network, backup, and mutation boundaries:
-
-- checks return `status: "local_only"`;
-- updates return `action: "skipped_local"` and `applied: false`;
-- `remote_version` remains `null`;
-- no branch resolution, fetch, staging, backup, or update is attempted.
 
 ## Remote-Managed Metadata
 

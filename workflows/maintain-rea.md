@@ -2,7 +2,7 @@
 
 Preserve the installed `reverse-engineer-anything` Skill's `local-only` policy before probing or changing REA. For an explicit bundled-Skill-only request, go directly to [Refresh Only The Bundled Skill](#refresh-only-the-bundled-skill). Otherwise use `python scripts/maintain_mcp.py check --entry rea --json` or the authorized `update` equivalent. Follow [maintain-mcp.md](maintain-mcp.md) for execution and reporting.
 
-The configured client launchers establish ownership of the REA npm installation. On Windows, Codex and WorkBuddy share the verified system nvm installation. WorkBuddy and WorkBuddy AI keep their existing registration fields and provider settings. An owner, version or compatibility error requires a matching installation to be established before retrying.
+The configured client launchers establish ownership of the REA npm installation. On Windows, Codex and WorkBuddy share the verified system nvm installation. WorkBuddy registrations keep their existing fields and provider settings. An owner, version or compatibility error requires a matching installation to be established before retrying.
 
 For an explicit dependency operation, the version of the actual REA npm installation determines the JADX pin and its Ghidra compatibility. The selected Ghidra version determines the JDK range. Recheck the related REA providers before activating a new Java path. Coordinate any nvm change with the npm prefix used by CodeGraph. Verify the configured launchers and Skill copies, then verify the live connections after the clients reconnect.
 

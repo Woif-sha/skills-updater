@@ -2,14 +2,14 @@
 name: skills-updater
 description: >
   This skill should be used when the user says "skills-updater", "检查 skill 更新",
-  "更新已安装的 skill", "从 GitHub 安装 skill", "同步 .skills-list.json",
+  "更新已安装的 skill", "从 GitHub 安装 skill", "初始化 Skill 管理", "同步 .skills-list.json",
   "这个 skill 是我自己写的，不要联网更新", "列出或清理 Intervention Record",
   "修复 skills-updater", "维护 .mcp-list.json 中的软件", "更新 REA", or
   "维护 CodeGraph". Covers Skill lifecycle under ~/.agents/skills, configured MCP
   software, updater-owned Intervention Records, and this updater.
 ---
 
-# Skills Updater
+# Agent Skills Manager
 
 Manage the canonical Skill store at `~/.agents/skills`.
 

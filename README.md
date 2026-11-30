@@ -1,106 +1,62 @@
-# Skills Updater
+# Agent Skills Manager｜跨助手统一管理 Skill
 
-维护 `~/.agents/skills` 下的 Skill，以及本机清单中已安装的 MCP 软件。
+把 Skill 集中放在 `~/.agents/skills`，让多个 AI 助手共用同一份。从 GitHub 安装、编辑或更新一次，已接入的助手就能读取同一份文件。你可以先看哪些 Skill 有更新，再决定更新哪些，也可以把自己写的 Skill 设为仅本地。
 
 [English](README.en.md)
 
-## 功能
+## 安装并初始化
 
-- 从 GitHub 安装单个 Skill、Skill Pack 或 OpenSpec 生成型 Skill。
-- 检查全部或指定 Skill 的远端版本。
-- 区分普通目录和根目录本身就是 Git 工作树的 Skill。
-- 在保留本地修改的前提下执行三方合并或 Git fast-forward。
-- 用 `updatePolicy: "local-only"` 永久禁止自编 Skill 的远端探测和更新。
-- 始终以结构化 JSON 报告自动化调用结果。
-
-## 环境要求
-
-- Python 3.10 或更高版本。
-- Git。
-- 能访问待安装或更新的 GitHub 仓库。
-- 安装或更新 OpenSpec 生成型 Skill，以及维护 npm 软件时需要 Node.js 和 npm。
-- MCP 软件维护需要 Python 3.11 或更新版本。自管安装包默认通过 `curl` 7.84 或更新版本下载。安装包使用最多 4 个滚动下载槽，curl 模式下支持 HTTP Range 的大包最多 64 路分段。
-
-运行时代码只使用 Python 标准库，不需要执行 `pip install`。
-
-## 配置 MCP 软件
-
-把 `.mcp-list.json` 放在 `~/.agents/skills/`，作为与 `.skills-list.json` 并列的本地配置。填写现有客户端注册路径、软件发布来源、安装位置和版本策略。脚本从实际安装读取当前版本。可参考 [CodeGraph 配置示例](README.en.md#configure-mcp-software)。
-
-Windows 可以配置 `download.idm`，通过本机 IDM 下载安装包。在 `download` 中加入 `"idm": {"executable": "D:/Internet Download Manager/IDMan.exe", "cache": "E:/Cache"}`，路径均为绝对路径，且缓存目录须已存在。更新器每次使用独立子目录，安装包校验并完成暂存后删除。IDM 按自身设置管理连接数和内部临时分段。
-
-全量检查与更新使用 `maintain_all.py check|update --json`，同时运行 Git Skill 与 MCP 软件维护，每 15 秒汇总进度。软件检查只读取版本和发布元数据。软件更新并发下载，校验后再应用并验证。软件单独运行时，标准错误会报告临时进度日志路径。更新结束时清理进度日志，最终 JSON 附带事务记录和回收结果。
-
-旧版本回收以更新记录中的安装归属、确切路径和验证结果为准。最近一组可回退版本继续保留。回收受路径占用或权限阻止时，后续更新调用会复查。参见 [软件维护流程](workflows/maintain-mcp.md)。
-
-## 安装 Skills Updater
-
-推荐把仓库直接克隆到统一 Skill 目录，并为这个根 Git 工作树写入完整来源元数据。以下 PowerShell 命令适用于全新安装：
+需要 Git、Python 3.10 或更新版本，以及访问 GitHub 的网络连接。以下是 Windows PowerShell 的首次安装步骤。
 
 ```powershell
 $skillDir = Join-Path $HOME ".agents\skills\skills-updater"
 New-Item -ItemType Directory -Force (Split-Path $skillDir) | Out-Null
 git clone https://github.com/Woif-sha/skills-updater.git $skillDir
-Set-Location $skillDir
-
-$sha = git rev-parse HEAD
-@'
-import json
-import sys
-from pathlib import Path
-
-metadata = {
-    "source": "Woif-sha/skills-updater",
-    "sourceType": "git",
-    "repoUrl": "https://github.com/Woif-sha/skills-updater",
-    "subpath": ".",
-    "installedBaseVersion": sys.argv[1],
-}
-Path(".openskills.json").write_text(
-    json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-    encoding="utf-8",
-)
-'@ | python - $sha
-
-python scripts/sync_skills_registry.py --json
+if ($LASTEXITCODE -ne 0) { throw "克隆失败" }
+python "$skillDir\scripts\sync_skills_registry.py" --init-self
 ```
 
-`.openskills.json` 是本地控制数据，已被 Git 忽略，不会提交到仓库。已有安装不要再次执行 `git clone`；进入原目录，确认元数据和 Git upstream 正确后运行注册表同步即可。
+克隆后手动初始化一次即可。命令会自动记录这次克隆的来源和提交，并生成本地 Skill 清单。已登记的安装可以在原目录重复运行该命令，已有的来源配置和更新基线会保留。
 
-## 快速使用
+## 第一次检查更新
 
-可以从任意目录调用脚本：
+在已经加载此 Skill 的助手里说「检查已安装的 Skill 有哪些更新」，也可以直接运行：
 
 ```powershell
 $updater = Join-Path $HOME ".agents\skills\skills-updater\scripts"
-
-# 同步本地注册表
-python "$updater\sync_skills_registry.py" --json
-
-# 检查全部或单个 Skill
-python "$updater\maintain_all.py" check --json
-python "$updater\check_updates.py" --skill zotero-paper-updater --json
-
-# 只检查更新流程，不应用更改
-python "$updater\update_agent_skills.py" --check-only --json
-
-# 更新全部或单个 Skill
-python "$updater\maintain_all.py" update --json
-python "$updater\update_agent_skills.py" --skill zotero-paper-updater --json
-
-# 检查已注册的 MCP 服务或更新 REA
-python "$updater\maintain_mcp.py" check --json
-python "$updater\maintain_mcp.py" update --entry rea --json
-
-# 默认只读列出 Intervention Records
-python "$updater\manage_interventions.py" --json
+python "$updater\check_updates.py"
 ```
 
-Skill 检查和更新命令可使用 `--lang zh` 或 `--lang en` 指定人类可读输出语言。自动化调用使用 `--json`。
+检查会显示哪些 Skill 可更新。确认后，可以说「更新已安装的 Skill」，或运行 `python "$updater\update_agent_skills.py"`。直接调用 `skills-updater` 会检查并应用可用更新。
 
-Skill 命令以 `~/.agents/skills` 为安装来源。修改 Skill 目录或 `.openskills.json` 后，运行同步命令生成 `.skills-list.json`。
+## 接入其他助手
 
-### 从 GitHub 安装
+让各助手直接读取共享目录，或在助手自己的 Skill 目录下为具体 Skill 建目录链接。工具在 `~/.agents/skills` 中安装和更新文件。下面是本项目在 Windows 上验证过的接入方式。
+
+| 助手 | 如何读取共享 Skill | 已验证的可选 MCP |
+| --- | --- | --- |
+| Codex | 直接读取 `~/.agents/skills` | REA、CodeGraph |
+| WorkBuddy | 从自己的 Skill 目录通过 Windows 目录联接读取 | REA |
+
+共验证了 **2 个 MCP 服务**。WorkBuddy 的链接可以按需创建。例如，安装好管理工具后，在 WorkBuddy 目录下添加它的入口：
+
+```powershell
+$workbuddySkills = Join-Path $HOME ".workbuddy\skills"
+New-Item -ItemType Directory -Force $workbuddySkills | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $workbuddySkills "skills-updater") `
+  -Target (Join-Path $HOME ".agents\skills\skills-updater")
+```
+
+已有同名目录时，先确认里面是否有自己的修改，再决定如何接入。
+
+## 共享目录里的两份清单
+
+| 文件 | 用途 | 如何维护 |
+| --- | --- | --- |
+| `.skills-list.json` | 记录已安装的 Skill、来源、版本和检查状态 | 初始化或检查时自动生成。手动增删目录后可运行 `sync_skills_registry.py` 刷新。 |
+| `.mcp-list.json` | 为可选 MCP 维护指定本机已有的服务、客户端配置、安装路径和版本策略 | 启用该功能时按本机配置填写。 |
+
+## 从 GitHub 安装
 
 ```powershell
 # 仓库根目录就是一个 Skill
@@ -121,7 +77,7 @@ python "$updater\install_agent_skill.py" `
   --workflow-id explore --json
 ```
 
-安装目标已存在、来源不是 GitHub、路径越界或来源契约不完整时，安装会明确失败，不会覆盖已有目录或猜测替代来源。
+OpenSpec 生成型 Skill 需要 Node.js 和 npm。安装命令会验证 GitHub 来源和目标路径，请使用尚未存在的目标目录。
 
 ## 自编 Skill：永久禁止远端更新
 
@@ -149,6 +105,18 @@ python "$updater\install_agent_skill.py" `
 - 更新结果为 `action: "skipped_local"`、`applied: false`；
 - `remote_version` 始终为 `null`；
 - 不解析远端分支，不 fetch，不暂存，不备份，也不尝试更新。
+
+## 可选 MCP 维护
+
+MCP 维护需要 Python 3.11 或更新版本和 npm。以 curl 下载独立安装包时需要 curl 7.84 或更新版本。
+
+把 `.mcp-list.json` 放在 `~/.agents/skills/`，作为与 `.skills-list.json` 并列的本地配置。填写现有客户端注册路径、软件发布来源、安装位置和版本策略。脚本从实际安装读取当前版本。可参考 [CodeGraph 配置示例](README.en.md#optional-mcp-maintenance)。
+
+Windows 可以配置 `download.idm`，通过本机 IDM 下载安装包。在 `download` 中加入 `"idm": {"executable": "D:/Internet Download Manager/IDMan.exe", "cache": "E:/Cache"}`，路径均为绝对路径，且缓存目录须已存在。更新器每次使用独立子目录，安装包校验并完成暂存后删除。IDM 按自身设置管理连接数和内部临时分段。
+
+全量检查与更新使用 `maintain_all.py check|update --json`，同时运行 Git Skill 与 MCP 软件维护，每 15 秒汇总进度。例行维护只检查已经登记的 MCP 服务。REA 依赖通过 `--entry` 按需维护。软件更新并发下载，校验后再应用并验证。软件单独运行时，标准错误会报告临时进度日志路径。更新结束时清理进度日志，最终 JSON 附带事务记录和回收结果。
+
+旧版本回收以更新记录中的安装归属、确切路径和验证结果为准。最近一组可回退版本继续保留。回收受路径占用或权限阻止时，后续更新调用会复查。参见 [软件维护流程](workflows/maintain-mcp.md)。
 
 ## 远端管理元数据
 
