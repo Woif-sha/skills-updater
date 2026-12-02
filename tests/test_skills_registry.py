@@ -43,7 +43,7 @@ class SkillsRegistryTests(unittest.TestCase):
             script = str(checkout / "scripts" / "sync_skills_registry.py")
             with mock.patch.object(command, "__file__", script), mock.patch.object(
                 command, "get_agent_skills_dir", return_value=root,
-            ), mock.patch.object(sys, "argv", [script, "--init-self", "--json"]), redirect_stdout(io.StringIO()) as output:
+            ), mock.patch.object(sys, "argv", [script, "--init", "--json"]), redirect_stdout(io.StringIO()) as output:
                 command.main()
 
             metadata = json.loads((checkout / ".openskills.json").read_text(encoding="utf-8"))

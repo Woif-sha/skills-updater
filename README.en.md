@@ -13,7 +13,7 @@ $skillDir = Join-Path $HOME ".agents\skills\skills-updater"
 New-Item -ItemType Directory -Force (Split-Path $skillDir) | Out-Null
 git clone https://github.com/Woif-sha/skills-updater.git $skillDir
 if ($LASTEXITCODE -ne 0) { throw "Clone failed" }
-python "$skillDir\scripts\sync_skills_registry.py" --init-self
+python "$skillDir\scripts\sync_skills_registry.py" --init
 ```
 
 Run initialization once after cloning. It records the checkout's source and commit and generates the local Skill registry. For a registered installation, you can rerun the command to refresh the registry. It preserves the existing source metadata and update baseline.

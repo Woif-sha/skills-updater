@@ -13,7 +13,7 @@ $skillDir = Join-Path $HOME ".agents\skills\skills-updater"
 New-Item -ItemType Directory -Force (Split-Path $skillDir) | Out-Null
 git clone https://github.com/Woif-sha/skills-updater.git $skillDir
 if ($LASTEXITCODE -ne 0) { throw "克隆失败" }
-python "$skillDir\scripts\sync_skills_registry.py" --init-self
+python "$skillDir\scripts\sync_skills_registry.py" --init
 ```
 
 克隆后手动初始化一次即可。命令会自动记录这次克隆的来源和提交，并生成本地 Skill 清单。已登记的安装可以在原目录重复运行该命令，已有的来源配置和更新基线会保留。

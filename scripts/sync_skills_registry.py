@@ -70,12 +70,12 @@ def main() -> None:
             "error_message": message,
         },
     )
-    parser.add_argument("--init-self", action="store_true", help="Register a fresh skills-updater checkout")
+    parser.add_argument("--init", action="store_true", help="Register a fresh skills-updater checkout")
     parser.add_argument("--json", action="store_true", help="Output JSON")
     args = parser.parse_args()
 
     skills_root = get_agent_skills_dir()
-    if args.init_self:
+    if args.init:
         initialize_self(skills_root)
     registry = sync_registry(skills_root)
     if args.json:
